@@ -14,7 +14,6 @@
     You should have received a copy of the GNU Lesser General Public License
     along with TON Blockchain Library.  If not, see <http://www.gnu.org/licenses/>.
 */
-#include "generics-helpers.h"
 #include "tolk.h"
 #include "type-system.h"
 
@@ -36,25 +35,6 @@
  */
 
 namespace tolk {
-
-std::vector<var_idx_t> transition_rvect_to_runtime_type(std::vector<var_idx_t>&& rvect, CodeBlob& code, TypePtr from_type, TypePtr dest_type, AnyV origin);
-
-// having `a = b` where `a` is `array<int?>`, b is `array<int>` (from=`int`, dest=`int?`),
-// check that this assignment can be done atomically, without unpacking a tuple and moving every item
-// example when can: `array<int> to array<int?>`, `[Point, Point] to [unknown, unknown]`
-// example when not: `array<Point> to array<Point?>`, because of transformation `[x y]` to `[x y type-id]`
-static bool can_safely_move_inside_tuple(TypePtr from, TypePtr dest) {
-  if (from->equal_to(dest) || dest == TypeDataUnknown::create()) {
-    return true;
-  }
-  if (from->get_width_on_stack() != 1 || dest->get_width_on_stack() != 1) {
-    return false;
-  }
-
-  CodeBlob tmp(nullptr);
-  std::vector same = transition_rvect_to_runtime_type({-1}, tmp, from, dest, nullptr);
-  return same[0] == -1 && tmp.var_cnt == 0;
-}
 
 std::vector<var_idx_t> transition_rvect_to_runtime_type(std::vector<var_idx_t>&& rvect, CodeBlob& code, TypePtr from_type, TypePtr dest_type, AnyV origin) {
 #ifdef TOLK_DEBUG
@@ -112,28 +92,15 @@ std::vector<var_idx_t> transition_rvect_to_runtime_type(std::vector<var_idx_t>&&
   }
 
   // transform anything to `unknown`
-  // type `unknown` can not occur inside a union (`5 as int|unknown` is forbidden), so do this before handling unions
-  // have: [value] or [slot ... slot]
-  // need: [value] or [tuple]
   if (dest_type == TypeDataUnknown::create()) {
-    if (from_slots == 1) {
-      return rvect;
-    }
-    std::vector ir_to_tuple = code.create_tmp_var(TypeDataUnknown::create(), origin, "(to-unknown)");
-    code.add_to_tuple(origin, ir_to_tuple, std::move(rvect));
-    return ir_to_tuple;
+    return rvect;
   }
-
+  
   // transform `unknown` to anything
-  // have: [value] or [tuple] (compile-time known that a tuple is of size N!=1)
-  // need: [value] or [slot ... slot]
+  // currently, `unknown` can be cast only to a single-slot type
   if (from_type == TypeDataUnknown::create()) {
-    if (dest_slots == 1) {
-      return rvect;
-    }
-    std::vector ir_from_tuple = code.create_tmp_var(dest_type, origin, "(from-unknown)");
-    code.add_un_tuple(origin, ir_from_tuple, std::move(rvect));
-    return ir_from_tuple;
+    tolk_assert(dest_slots == 1);
+    return rvect;
   }
 
   // handle unions, there are many combinations, since tagged unions have special stack layout and optimizations
@@ -160,7 +127,7 @@ std::vector<var_idx_t> transition_rvect_to_runtime_type(std::vector<var_idx_t>&&
     rvect.reserve(dest_slots);      // keep rvect[0], it's already null
     for (int i = 1; i < dest_slots - 1; ++i) {
       std::vector ith_null = code.create_tmp_var(TypeDataNullLiteral::create(), origin, "(null-literal)");
-      code.add_call(origin, ith_null, {}, null_sym);
+      code.emplace_back(origin, Op::_Call, ith_null, std::vector<var_idx_t>{}, null_sym);
       rvect.push_back(ith_null[0]);
     }
     rvect.push_back(code.create_int(origin, 0, "(UTag)"));
@@ -205,7 +172,7 @@ std::vector<var_idx_t> transition_rvect_to_runtime_type(std::vector<var_idx_t>&&
     tolk_assert(from_union->has_null() && from_slots == 1);
     FunctionPtr null_sym = lookup_function("__null");
     std::vector new_rvect = code.create_tmp_var(TypeDataNullLiteral::create(), origin, "(null-literal)");
-    code.add_call(origin, new_rvect, {}, null_sym);
+    code.emplace_back(origin, Op::_Call, new_rvect, std::vector<var_idx_t>{}, null_sym);
     return new_rvect;
   }
 
@@ -236,20 +203,20 @@ std::vector<var_idx_t> transition_rvect_to_runtime_type(std::vector<var_idx_t>&&
     std::vector<var_idx_t> new_rvect(dest_slots);
     for (int i = 0; i < dest_slots - 2; ++i) {    // N-1 nulls
       std::vector ith_null = code.create_tmp_var(TypeDataNullLiteral::create(), origin, "(null-literal)");
-      code.add_call(origin, ith_null, {}, null_sym);
+      code.emplace_back(origin, Op::_Call, ith_null, std::vector<var_idx_t>{}, null_sym);
       new_rvect[i] = ith_null[0];
     }
     new_rvect[dest_slots - 2] = rvect[0];   // value
     new_rvect[dest_slots - 1] = code.create_tmp_var(TypeDataInt::create(), origin, "(UTag)")[0];
 
     std::vector ir_eq_null = code.create_tmp_var(TypeDataBool::create(), origin, "(value-is-null)");
-    code.add_call(origin, ir_eq_null, rvect, lookup_function("__isNull"));
-    Op& if_op = code.add_if_else(origin, ir_eq_null);
+    code.emplace_back(origin, Op::_Call, ir_eq_null, rvect, lookup_function("__isNull"));
+    Op& if_op = code.emplace_back(origin, Op::_If, ir_eq_null);
     code.push_set_cur(if_op.block0);
-    code.add_int_const(origin, {new_rvect[dest_slots - 1]}, td::make_refint(0));
+    code.emplace_back(origin, Op::_IntConst, std::vector{new_rvect[dest_slots - 1]}, td::make_refint(0));
     code.close_pop_cur(origin);
     code.push_set_cur(if_op.block1);
-    code.add_int_const(origin, {new_rvect[dest_slots - 1]}, td::make_refint(from_union->or_null->get_type_id()));
+    code.emplace_back(origin, Op::_IntConst, std::vector{new_rvect[dest_slots - 1]}, td::make_refint(from_union->or_null->get_type_id()));
     code.close_pop_cur(origin);
     return new_rvect;
   }
@@ -267,7 +234,7 @@ std::vector<var_idx_t> transition_rvect_to_runtime_type(std::vector<var_idx_t>&&
       FunctionPtr null_sym = lookup_function("__null");
       std::vector ith_null = code.create_tmp_var(TypeDataNullLiteral::create(), origin, "(UVar.null)");
       prepend_nulls.push_back(ith_null[0]);
-      code.add_call(origin, std::move(ith_null), {}, null_sym);
+      code.emplace_back(origin, Op::_Call, std::move(ith_null), std::vector<var_idx_t>{}, null_sym);
     }
     rvect.insert(rvect.begin(), prepend_nulls.begin(), prepend_nulls.end());
     return rvect;
@@ -315,12 +282,12 @@ std::vector<var_idx_t> transition_rvect_to_runtime_type(std::vector<var_idx_t>&&
       FunctionPtr null_sym = lookup_function("__null");
       std::vector ith_null = code.create_tmp_var(TypeDataNullLiteral::create(), origin, "(UVar.null)");
       prepend_nulls.push_back(ith_null[0]);
-      code.add_call(origin, std::move(ith_null), {}, null_sym);
+      code.emplace_back(origin, Op::_Call, std::move(ith_null), std::vector<var_idx_t>{}, null_sym);
     }
     rvect.insert(rvect.begin(), prepend_nulls.begin(), prepend_nulls.end());
 
     std::vector ir_last_utag = code.create_tmp_var(TypeDataInt::create(), origin, "(UTag)");
-    code.add_int_const(origin, ir_last_utag, td::make_refint(dest_subtype->get_type_id()));
+    code.emplace_back(origin, Op::_IntConst, ir_last_utag, td::make_refint(dest_subtype->get_type_id()));
     rvect.push_back(ir_last_utag[0]);
     return rvect;
   }
@@ -354,6 +321,11 @@ std::vector<var_idx_t> transition_rvect_to_runtime_type(std::vector<var_idx_t>&&
     return rvect;
   }
 
+  // transform a typed tuple `[int, int]` to an untyped `tuple`
+  if (from_type->try_as<TypeDataBrackets>() && dest_type->try_as<TypeDataTuple>()) {
+    return rvect;
+  }
+
   // transform a tensor to a tensor
   // - `(1, null)` to `(int, slice?)`
   // - `(1, null)` to `(int, (int,int)?)`
@@ -375,135 +347,13 @@ std::vector<var_idx_t> transition_rvect_to_runtime_type(std::vector<var_idx_t>&&
     return dest_rvect;
   }
 
-  // handle arrays and shapes (TVM tuples at runtime)
-  const TypeDataArray* from_array = from_type->try_as<TypeDataArray>();
-  const TypeDataArray* dest_array = dest_type->try_as<TypeDataArray>();
-  const TypeDataShapedTuple* from_shaped = from_type->try_as<TypeDataShapedTuple>();
-  const TypeDataShapedTuple* dest_shaped = dest_type->try_as<TypeDataShapedTuple>();
-  const TypeDataMapKV* dest_mapKV = dest_type->try_as<TypeDataMapKV>();
-
-  // transform an array to another array
-  // - `array<int>` to `array<int?>`
-  // - `array<int?>` to `array<unknown>`
-  // - `array<Point>` to `array<Point?>`
-  if (from_array && dest_array) {
-    // if no inner transformations required, just re-use a ready TVM tuple
-    if (can_safely_move_inside_tuple(from_array->innerT, dest_array->innerT)) {
-      return rvect;
-    }
-
-    // otherwise, transform every element, e.g. `array<Point>` to `array<Point?>`: each from [x y] to [x y type-id]
-    // it's done via generating a loop; pseudocode: `i = 0; repeat (a1.size()) { a2.push(a1.get(i) as T2); i++ }`
-    var_idx_t ir_one = code.create_int(origin, 1, "(one)");
-    std::vector ir_loop_i = {code.create_int(origin, 0, "(loop-i)")};
-    std::vector ir_result_arr = code.create_tmp_var(TypeDataArray::create(TypeDataUnknown::create()), origin, "(target-array)");
-    code.add_to_tuple(origin, ir_result_arr, {});
-    std::vector ir_orig_size = code.create_tmp_var(TypeDataInt::create(), origin, "(orig-tuple-size)");
-    code.add_call(origin, ir_orig_size, rvect, lookup_function("array<T>.size"));
-    Op& repeat_op = code.add_repeat_loop(origin, ir_orig_size);
-    code.push_set_cur(repeat_op.block0);
-    std::vector ir_ith_elem = code.create_tmp_var(from_array->innerT, origin, "(ith-orig-elem)");
-    code.add_call(origin, ir_ith_elem, {rvect[0], ir_loop_i[0]}, lookup_function("array<T>.get"));
-    ir_ith_elem = transition_rvect_to_runtime_type(std::move(ir_ith_elem), code, from_array->innerT, dest_array->innerT, origin);
-    std::vector<var_idx_t> ir_args_push;
-    ir_args_push.reserve(1 + ir_ith_elem.size());
-    ir_args_push.push_back(ir_result_arr[0]);
-    ir_args_push.insert(ir_args_push.end(), ir_ith_elem.begin(), ir_ith_elem.end());
-    code.add_call(origin, ir_result_arr, std::move(ir_args_push), lookup_function("array<T>.push"));
-    code.add_call(origin, ir_loop_i, {ir_loop_i[0], ir_one}, lookup_function("_+_"));
-    code.close_pop_cur(origin);
-    return ir_result_arr;
-  }
-
-  // transform a shape to an array (they both are TVM tuples)
-  // - `[int, int]` to `array<int>`
-  // - `[int, slice, Point]` to `array<unknown>`
-  if (from_shaped && dest_array) {
-    int shape_size = from_shaped->size();
-    bool safely_move = true;
-    for (int i = 0; i < shape_size; ++i) {
-      safely_move &= can_safely_move_inside_tuple(from_shaped->items[i], dest_array->innerT);
-    }
-    if (safely_move) {
-      return rvect;
-    }
-
-    std::vector ir_un_tuple = code.create_tmp_var(TypeDataTensor::create(std::vector(shape_size, TypeDataUnknown::create())), origin, "(unpack-shape)");
-    code.add_un_tuple(origin, ir_un_tuple, std::move(rvect));
-    std::vector ir_result_arr = code.create_tmp_var(TypeDataArray::create(TypeDataUnknown::create()), origin, "(target-array)");
-    code.add_to_tuple(origin, ir_result_arr, {});
-    for (int i = 0; i < shape_size; ++i) {
-      std::vector ir_ith_elem = { ir_un_tuple[i] };
-      ir_ith_elem = transition_rvect_to_runtime_type(std::move(ir_ith_elem), code, TypeDataUnknown::create(), from_shaped->items[i], origin);
-      ir_ith_elem = transition_rvect_to_runtime_type(std::move(ir_ith_elem), code, from_shaped->items[i], dest_array->innerT, origin);
-      std::vector<var_idx_t> ir_args_push = std::move(ir_ith_elem);
-      ir_args_push.insert(ir_args_push.begin(), ir_result_arr[0]);
-      code.add_call(origin, ir_result_arr, std::move(ir_args_push), lookup_function("array<T>.push"));
-    }
-    return ir_result_arr;
-  }
-
-  // transform a shape to a shape
-  // - `[int, int]` to `[int?, int?]`
-  // - `[Point, null]` to `[Point?, Point?]`
-  // - `[Point?, Point?]` to `[Point, null]` (smart cast)
-  if (from_shaped && dest_shaped) {
-    tolk_assert(dest_shaped->size() == from_shaped->size());
-    int shape_size = dest_shaped->size();
-    bool safely_move = true;
-    for (int i = 0; i < shape_size; ++i) {
-      safely_move &= can_safely_move_inside_tuple(from_shaped->items[i], dest_shaped->items[i]);
-    }
-    if (safely_move) {
-      return rvect;
-    }
-
-    std::vector ir_un_tuple = code.create_tmp_var(TypeDataTensor::create(std::vector(shape_size, TypeDataUnknown::create())), origin, "(unpack-shape)");
-    code.add_un_tuple(origin, ir_un_tuple, std::move(rvect));
-    std::vector ir_result_arr = code.create_tmp_var(TypeDataArray::create(TypeDataUnknown::create()), origin, "(target-shape)");
-    code.add_to_tuple(origin, ir_result_arr, {});
-    for (int i = 0; i < shape_size; ++i) {
-      std::vector ir_ith_elem = { ir_un_tuple[i] };
-      ir_ith_elem = transition_rvect_to_runtime_type(std::move(ir_ith_elem), code, TypeDataUnknown::create(), from_shaped->items[i], origin);
-      ir_ith_elem = transition_rvect_to_runtime_type(std::move(ir_ith_elem), code, from_shaped->items[i], dest_shaped->items[i], origin);
-      std::vector<var_idx_t> ir_args_push = std::move(ir_ith_elem);
-      ir_args_push.insert(ir_args_push.begin(), ir_result_arr[0]);
-      code.add_call(origin, ir_result_arr, std::move(ir_args_push), lookup_function("array<T>.push"));
-    }
-    return ir_result_arr;
-  }
-
-  // transform a shape to a map
-  // - `[]` to `map<int32, bool>` and any other empty map
-  // - `[ [1, true] ]` to `map<int32, bool>` (non-empty map) not supported yet, checked earlier
-  if (from_shaped && dest_mapKV) {
-    tolk_assert(from_shaped->size() == 0 && rvect.size() == 1);
-    std::vector ir_result_map = code.create_tmp_var(TypeDataNullLiteral::create(), origin, "(map)");
-    code.add_call(origin, ir_result_map, {}, lookup_function("createEmptyMap"));
-    return ir_result_map;
-  }
-
-  // handle structs and typed cells (which are also structs in stdlib)
-  const TypeDataStruct* from_struct = from_type->try_as<TypeDataStruct>();
-  const TypeDataStruct* dest_struct = dest_type->try_as<TypeDataStruct>();
-
-  // transform `[]` to `lisp_list<T>` / `[1, 2, 3]` to `lisp_list<int>`
-  if (from_shaped && dest_struct && dest_struct->struct_ref->is_instantiation_of_LispListT()) {
-    TypePtr list_T = dest_struct->struct_ref->substitutedTs->typeT_at(0);
-    std::vector ir_un_tuple = code.create_tmp_var(TypeDataTensor::create(std::vector(from_shaped->size(), TypeDataUnknown::create())), origin, "(unpack-shape)");
-    code.add_un_tuple(origin, ir_un_tuple, std::move(rvect));
-    std::vector ir_result_list = code.create_tmp_var(TypeDataNullLiteral::create(), origin, "(lisp-list)");
-    code.add_call(origin, ir_result_list, {}, lookup_function("__null"));
-    for (int i = from_shaped->size() - 1; i >= 0; --i) {
-      std::vector ir_ith_elem = { ir_un_tuple[i] };
-      ir_ith_elem = transition_rvect_to_runtime_type(std::move(ir_ith_elem), code, TypeDataUnknown::create(), from_shaped->items[i], origin);
-      ir_ith_elem = transition_rvect_to_runtime_type(std::move(ir_ith_elem), code, from_shaped->items[i], list_T, origin);
-      ir_ith_elem = transition_rvect_to_runtime_type(std::move(ir_ith_elem), code, list_T, TypeDataUnknown::create(), origin);
-      std::vector<var_idx_t> ir_args_tuple = std::move(ir_ith_elem);
-      ir_args_tuple.push_back(ir_result_list[0]);
-      code.add_to_tuple(origin, ir_result_list, std::move(ir_args_tuple));
-    }
-    return ir_result_list;
+  // transform typed to tuples
+  // - `[1, null]` to `[int, int?]`
+  // - `[1, null]` to `[int, [int?,int?]?]`
+  // to changes to rvect, since tuples contain only 1-slot elements
+  if (dest_type->try_as<TypeDataBrackets>() && from_type->try_as<TypeDataBrackets>()) {
+    tolk_assert(dest_slots == 1 && from_slots == 1);
+    return rvect;
   }
 
   // transform a callable to a callable
@@ -512,6 +362,10 @@ std::vector<var_idx_t> transition_rvect_to_runtime_type(std::vector<var_idx_t>&&
     tolk_assert(dest_slots == 1 && from_slots == 1);
     return rvect;
   }
+
+  // handle structs and typed cells (which are also structs in stdlib)
+  const TypeDataStruct* from_struct = from_type->try_as<TypeDataStruct>();
+  const TypeDataStruct* dest_struct = dest_type->try_as<TypeDataStruct>();
 
   // transform struct A to struct B
   // different structs are typically not assignable, but Wrapper<WrapperAlias<int>> is ok to Wrapper<Wrapper<int>>
@@ -522,12 +376,12 @@ std::vector<var_idx_t> transition_rvect_to_runtime_type(std::vector<var_idx_t>&&
 
   // transform `Cell<Something>` to `cell`
   if (from_struct && dest_type == TypeDataCell::create()) {
-    tolk_assert(from_slots == 1 && from_struct->struct_ref->is_instantiation_of_CellT());
+    tolk_assert(from_slots == 1 && from_struct->struct_ref->is_instantiation_of_generic_struct());
     return rvect;
   }
   // and vice versa, `cell as Cell<Something>`
   if (from_type == TypeDataCell::create() && dest_struct) {
-    tolk_assert(dest_slots == 1 && dest_struct->struct_ref->is_instantiation_of_CellT());
+    tolk_assert(dest_slots == 1 && dest_struct->struct_ref->is_instantiation_of_generic_struct());
     return rvect;
   }
 
