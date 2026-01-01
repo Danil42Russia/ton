@@ -17,7 +17,6 @@
 #include "tolk.h"
 #include "compilation-errors.h"
 #include "compiler-state.h"
-#include "compiler-settings.h"
 #include "type-system.h"
 #include "generics-helpers.h"
 #include "ast.h"
@@ -26,18 +25,16 @@ namespace tolk {
 using namespace std::literals::string_literals;
 
 // given func_type = `(slice, int) -> slice` and func flags, create SymLocalVarOrParameter
-// param_names is optional: when provided, parameters get names (used for "big" built-in functions, so that
-// their arguments appear in debug info / source maps); when empty, parameters remain unnamed
-static std::vector<LocalVarData> define_builtin_parameters(const std::vector<TypePtr>& params_types, int func_flags,
-                                                           const std::vector<std::string>& param_names = {}) {
+// currently (see at the bottom) parameters of built-in functions are unnamed:
+// built-in functions are created using a resulting type
+static std::vector<LocalVarData> define_builtin_parameters(const std::vector<TypePtr>& params_types, int func_flags) {
   // `loadInt()`, `storeInt()`: they accept `self` and mutate it; no other options available in built-ins for now
   bool is_mutate_self = func_flags & FunctionData::flagHasMutateParams;
   std::vector<LocalVarData> parameters;
   parameters.reserve(params_types.size());
 
   for (int i = 0; i < static_cast<int>(params_types.size()); ++i) {
-    std::string pname = (i < static_cast<int>(param_names.size())) ? param_names[i] : "";
-    LocalVarData p_sym(std::move(pname), {}, params_types[i], nullptr, (i == 0 && is_mutate_self) * LocalVarData::flagMutateParameter, i);
+    LocalVarData p_sym("", {}, params_types[i], nullptr, (i == 0 && is_mutate_self) * LocalVarData::flagMutateParameter, i);
     parameters.push_back(std::move(p_sym));
   }
 
@@ -45,14 +42,13 @@ static std::vector<LocalVarData> define_builtin_parameters(const std::vector<Typ
 }
 
 static void define_builtin_func(const std::string& name, const std::vector<TypePtr>& params_types, TypePtr return_type, const GenericsDeclaration* genericTs, const std::function<FunctionBodyBuiltinAsmOp::CompileToAsmOpImpl>& func, int flags) {
-  auto* f_sym = new FunctionData(name, {}, "", nullptr, return_type, define_builtin_parameters(params_types, flags), flags, FunctionInlineMode::notCalculated, genericTs, nullptr, {}, new FunctionBodyBuiltinAsmOp(func), nullptr);
+  auto* f_sym = new FunctionData(name, {}, "", nullptr, return_type, define_builtin_parameters(params_types, flags), flags, FunctionInlineMode::notCalculated, genericTs, nullptr, new FunctionBodyBuiltinAsmOp(func), nullptr);
   G.symtable.add_function(f_sym);
   G.all_builtins.push_back(f_sym);
 }
 
-static void define_builtin_func(const std::string& name, const std::vector<TypePtr>& params_types, TypePtr return_type, const GenericsDeclaration* genericTs, const std::function<FunctionBodyBuiltinGenerateOps::GenerateOpsImpl>& func, int flags,
-                                const std::vector<std::string>& param_names = {}) {
-  auto* f_sym = new FunctionData(name, {}, "", nullptr, return_type, define_builtin_parameters(params_types, flags, param_names), flags, FunctionInlineMode::notCalculated, genericTs, nullptr, {}, new FunctionBodyBuiltinGenerateOps(func), nullptr);
+static void define_builtin_func(const std::string& name, const std::vector<TypePtr>& params_types, TypePtr return_type, const GenericsDeclaration* genericTs, const std::function<FunctionBodyBuiltinGenerateOps::GenerateOpsImpl>& func, int flags) {
+  auto* f_sym = new FunctionData(name, {}, "", nullptr, return_type, define_builtin_parameters(params_types, flags), flags, FunctionInlineMode::notCalculated, genericTs, nullptr, new FunctionBodyBuiltinGenerateOps(func), nullptr);
   G.symtable.add_function(f_sym);
   G.all_builtins.push_back(f_sym);
 }
@@ -60,7 +56,7 @@ static void define_builtin_func(const std::string& name, const std::vector<TypeP
 static void define_builtin_method(const std::string& name, TypePtr receiver_type, const std::vector<TypePtr>& params_types, TypePtr return_type, const GenericsDeclaration* genericTs, const std::function<FunctionBodyBuiltinAsmOp::CompileToAsmOpImpl>& func, int flags,
                                 std::initializer_list<int> arg_order = {}, std::initializer_list<int> ret_order = {}) {
   std::string method_name = name.substr(name.find('.') + 1);
-  auto* f_sym = new FunctionData(name, {}, std::move(method_name), receiver_type, return_type, define_builtin_parameters(params_types, flags), flags, FunctionInlineMode::notCalculated, genericTs, nullptr, {}, new FunctionBodyBuiltinAsmOp(func), nullptr);
+  auto* f_sym = new FunctionData(name, {}, std::move(method_name), receiver_type, return_type, define_builtin_parameters(params_types, flags), flags, FunctionInlineMode::notCalculated, genericTs, nullptr, new FunctionBodyBuiltinAsmOp(func), nullptr);
   f_sym->arg_order = arg_order;
   f_sym->ret_order = ret_order;
   G.symtable.add_function(f_sym);
@@ -68,10 +64,9 @@ static void define_builtin_method(const std::string& name, TypePtr receiver_type
   G.all_methods.push_back(f_sym);
 }
 
-void define_builtin_method(const std::string& name, TypePtr receiver_type, const std::vector<TypePtr>& params_types, TypePtr return_type, const GenericsDeclaration* genericTs, const std::function<FunctionBodyBuiltinGenerateOps::GenerateOpsImpl>& func, int flags,
-                           const std::vector<std::string>& param_names = {}) {
+void define_builtin_method(const std::string& name, TypePtr receiver_type, const std::vector<TypePtr>& params_types, TypePtr return_type, const GenericsDeclaration* genericTs, const std::function<FunctionBodyBuiltinGenerateOps::GenerateOpsImpl>& func, int flags) {
   std::string method_name = name.substr(name.find('.') + 1);
-  auto* f_sym = new FunctionData(name, {}, std::move(method_name), receiver_type, return_type, define_builtin_parameters(params_types, flags, param_names), flags, FunctionInlineMode::notCalculated, genericTs, nullptr, {}, new FunctionBodyBuiltinGenerateOps(func), nullptr);
+  auto* f_sym = new FunctionData(name, {}, std::move(method_name), receiver_type, return_type, define_builtin_parameters(params_types, flags), flags, FunctionInlineMode::notCalculated, genericTs, nullptr, new FunctionBodyBuiltinGenerateOps(func), nullptr);
   G.symtable.add_function(f_sym);
   G.all_builtins.push_back(f_sym);
   G.all_methods.push_back(f_sym);
@@ -90,11 +85,6 @@ void FunctionBodyAsm::compile(AsmOpList& dest, AnyV origin) const {
   }
 }
 
-// the option `-O2` (turned on by default) enables optimizations (particularly, peephole ones);
-// if so, some asm instructions are generated to be transformed later (they are not valid to Fift as-is)
-static bool will_run_peephole() {
-  return G_settings.optimization_level >= 2;
-}
 
 static std::string op_postfix_N_untuple(std::string cmd, int n_slots) {
   if (n_slots != 1) {
@@ -121,10 +111,6 @@ static std::string op_prefix_N_tuple(std::string cmd, int n_slots) {
 
 int emulate_negate(int a) {
   int f = VarDescr::_Pos | VarDescr::_Neg;
-  if ((a & f) && (~a & f)) {
-    a ^= f;
-  }
-  f = VarDescr::_Bit | VarDescr::_Bool;
   if ((a & f) && (~a & f)) {
     a ^= f;
   }
@@ -162,9 +148,9 @@ int emulate_sub(int a, int b) {
 }
 
 int emulate_mul(int a, int b) {
-  if ((b & (VarDescr::_NonZero | VarDescr::_Bit)) == (VarDescr::_NonZero | VarDescr::_Bit)) {
+  if ((b & VarDescr::ConstOne) == VarDescr::ConstOne) {
     return a;
-  } else if ((a & (VarDescr::_NonZero | VarDescr::_Bit)) == (VarDescr::_NonZero | VarDescr::_Bit)) {
+  } else if ((a & VarDescr::ConstOne) == VarDescr::ConstOne) {
     return b;
   }
   int u = a & b, v = a | b;
@@ -184,11 +170,6 @@ int emulate_mul(int a, int b) {
   } else if (!(~v & (VarDescr::_Pos | VarDescr::_Neg))) {
     r |= VarDescr::_Neg;
   }
-  if (u & (VarDescr::_Bit | VarDescr::_Bool)) {
-    r |= VarDescr::_Bit;
-  } else if (!(~v & (VarDescr::_Bit | VarDescr::_Bool))) {
-    r |= VarDescr::_Bool;
-  }
   r |= v & VarDescr::_Even;
   r |= u & (VarDescr::_Odd | VarDescr::_NonZero);
   return r;
@@ -205,7 +186,6 @@ int emulate_bitwise_and(int a, int b) {
     return VarDescr::ConstZero;
   }
   r |= both & (VarDescr::_Even | VarDescr::_Odd);
-  r |= both & (VarDescr::_Bit | VarDescr::_Bool);
   if (both & VarDescr::_Odd) {
     r |= VarDescr::_NonZero;
   }
@@ -261,7 +241,7 @@ int emulate_bitwise_not(int a) {
   if ((a2 & f) && (~a2 & f)) {
     a2 ^= f;
   }
-  a2 &= ~(VarDescr::_Zero | VarDescr::_NonZero | VarDescr::_Bit | VarDescr::_Pos | VarDescr::_Neg);
+  a2 &= ~(VarDescr::_Zero | VarDescr::_NonZero | VarDescr::_Pos | VarDescr::_Neg);
   if ((a & VarDescr::_Neg) && (a & VarDescr::_NonZero)) {
     a2 |= VarDescr::_Pos;
   }
@@ -284,9 +264,9 @@ int emulate_lshift(int a, int b) {
 }
 
 int emulate_div(int a, int b) {
-  if ((b & (VarDescr::_NonZero | VarDescr::_Bit)) == (VarDescr::_NonZero | VarDescr::_Bit)) {
+  if ((b & VarDescr::ConstOne) == VarDescr::ConstOne) {
     return a;
-  } else if ((b & (VarDescr::_NonZero | VarDescr::_Bool)) == (VarDescr::_NonZero | VarDescr::_Bool)) {
+  } else if ((b & VarDescr::ConstOne) == VarDescr::ConstOne) {
     return emulate_negate(a);
   }
   if (b & VarDescr::_Zero) {
@@ -309,11 +289,6 @@ int emulate_div(int a, int b) {
   } else if (!(~v & (VarDescr::_Pos | VarDescr::_Neg))) {
     r |= VarDescr::_Neg;
   }
-  if (u & (VarDescr::_Bit | VarDescr::_Bool)) {
-    r |= VarDescr::_Bit;
-  } else if (!(~v & (VarDescr::_Bit | VarDescr::_Bool))) {
-    r |= VarDescr::_Bool;
-  }
   return r;
 }
 
@@ -330,9 +305,7 @@ int emulate_rshift(int a, int b) {
 }
 
 int emulate_mod(int a, int b, int round_mode = -1) {
-  if ((b & (VarDescr::_NonZero | VarDescr::_Bit)) == (VarDescr::_NonZero | VarDescr::_Bit)) {
-    return VarDescr::ConstZero;
-  } else if ((b & (VarDescr::_NonZero | VarDescr::_Bool)) == (VarDescr::_NonZero | VarDescr::_Bool)) {
+  if ((b & VarDescr::ConstOne) == VarDescr::ConstOne) {
     return VarDescr::ConstZero;
   }
   if (b & VarDescr::_Zero) {
@@ -353,14 +326,6 @@ int emulate_mod(int a, int b, int round_mode = -1) {
     r |= b & (VarDescr::_Pos | VarDescr::_Neg);
   } else if (round_mode > 0) {
     r |= emulate_negate(b) & (VarDescr::_Pos | VarDescr::_Neg);
-  }
-  if (a & (VarDescr::_Bit | VarDescr::_Bool)) {
-    if (r & VarDescr::_Pos) {
-      r |= VarDescr::_Bit;
-    }
-    if (r & VarDescr::_Neg) {
-      r |= VarDescr::_Bool;
-    }
   }
   if (b & VarDescr::_Even) {
     r |= a & (VarDescr::_Even | VarDescr::_Odd);
@@ -402,19 +367,29 @@ bool VarDescr::always_neq(const VarDescr& other) const {
          (always_odd() && other.always_even());
 }
 
-static AsmOp exec_op(AnyV origin, std::string op, int args, int retv = 1) {
+AsmOp exec_op(AnyV origin, std::string op) {
+  return AsmOp::Custom(origin, op);
+}
+
+AsmOp exec_op(AnyV origin, std::string op, int args, int retv = 1) {
   return AsmOp::Custom(origin, op, args, retv);
 }
 
-static AsmOp exec_arg_op(AnyV origin, std::string op, long long arg, int args, int retv = 1) {
+AsmOp exec_arg_op(AnyV origin, std::string op, long long arg, int args, int retv) {
   std::ostringstream os;
   os << arg << ' ' << op;
   return AsmOp::Custom(origin, os.str(), args, retv);
 }
 
-static AsmOp exec_arg_op(AnyV origin, std::string op, td::RefInt256 arg, int args, int retv = 1) {
+AsmOp exec_arg_op(AnyV origin, std::string op, td::RefInt256 arg, int args, int retv) {
   std::ostringstream os;
   os << arg << ' ' << op;
+  return AsmOp::Custom(origin, os.str(), args, retv);
+}
+
+AsmOp exec_arg2_op(AnyV origin, std::string op, long long imm1, long long imm2, int args, int retv) {
+  std::ostringstream os;
+  os << imm1 << ' ' << imm2 << ' ' << op;
   return AsmOp::Custom(origin, os.str(), args, retv);
 }
 
@@ -538,7 +513,7 @@ static AsmOp compile_logical_not(std::vector<VarDescr>& res, std::vector<VarDesc
   // but we do insert a fake instruction `BOOLNOT` instead of `NOT` for future peephole optimizations;
   // for instance, `BOOLNOT + N THROWIF` => `N THROWIFNOT`, but for `NOT` (generally) it's incorrect;
   // un-optimized `BOOLNOT` are later replaced with a regular `NOT`
-  return for_int_arg || !will_run_peephole() ? exec_op(origin, "0 EQINT", 1) : exec_op(origin, "BOOLNOT", 1);
+  return for_int_arg ? exec_op(origin, "0 EQINT", 1) : exec_op(origin, "BOOLNOT", 1);
 }
 
 static AsmOp compile_bitwise_and(std::vector<VarDescr>& res, std::vector<VarDescr>& args, AnyV origin) {
@@ -1001,7 +976,7 @@ static AsmOp compile_cmp_int(std::vector<VarDescr>& res, std::vector<VarDescr>& 
 static AsmOp compile_throw(std::vector<VarDescr>& res, std::vector<VarDescr>& args, AnyV origin) {
   tolk_assert(res.empty() && args.size() == 1);
   VarDescr& x = args[0];
-  if (x.is_int_const() && x.int_const >= 0 && x.int_const < (will_run_peephole() ? 65536 : 2048)) {
+  if (x.is_int_const() && x.int_const >= 0) {
     // in Fift assembler, "N THROW" is valid if N < 2048; for big N (particularly, widely used 0xFFFF)
     // we now still generate "N THROW", and later, in optimizer, transform it to "PUSHINT" + "THROWANY"
     x.unused();
@@ -1143,7 +1118,7 @@ static AsmOp compile_store_int(std::vector<VarDescr>& res, std::vector<VarDescr>
   // purpose: to merge consecutive `b.storeUint(0, 1).storeUint(1, 1)` into one "1 PUSHINT + 2 STU",
   // when constant arguments are passed, keep them as a separate (fake) instruction, to be handled by optimizer later
   bool value_and_len_is_const = z.is_int_const() && x.is_int_const();
-  if (value_and_len_is_const && x.int_const >= 0 && z.int_const > 0 && z.int_const <= 256 && will_run_peephole()) {
+  if (value_and_len_is_const && x.int_const >= 0 && z.int_const > 0 && z.int_const <= 256 && G.settings.optimization_level >= 2) {
     // don't handle negative numbers or potential overflow, merging them is incorrect
     int len = static_cast<int>(z.int_const->to_long());
     if (x.int_const->fits_bits(len, sgnd)) {
@@ -1184,11 +1159,11 @@ static AsmOp compile_store_bool(std::vector<VarDescr>& res, std::vector<VarDescr
   auto& v = args[1];
   // same purpose as for storeInt/storeUint above
   // (particularly, `b.storeUint(const_int,32).storeBool(const_bool)` will be joined)
-  if (v.is_int_const() && v.int_const == 0 && will_run_peephole()) {
+  if (v.is_int_const() && v.int_const == 0 && G.settings.optimization_level >= 2) {
     v.unused();
     return AsmOp::Custom(origin, "MY_store_intU 0 1", 1);
   }
-  if (v.is_int_const() && v.int_const == -1 && will_run_peephole()) {
+  if (v.is_int_const() && v.int_const == -1 && G.settings.optimization_level >= 2) {
     v.unused();
     return AsmOp::Custom(origin, "MY_store_intU 1 1", 1);
   }
@@ -1201,7 +1176,7 @@ static AsmOp compile_store_coins(std::vector<VarDescr>& res, std::vector<VarDesc
   auto& v = args[1];
   // same purpose as for storeInt/storeUint above
   // (particularly, `b.storeUint(const_int,32).storeCoins(const_zero)` will be joined)
-  if (v.is_int_const() && v.int_const == 0 && will_run_peephole()) {
+  if (v.is_int_const() && v.int_const == 0 && G.settings.optimization_level >= 2) {
     v.unused();
     return AsmOp::Custom(origin, "MY_store_intU 0 4", 1);
   }
@@ -1231,11 +1206,11 @@ static AsmOp compile_slice_sdbeginsq(std::vector<VarDescr>& res, std::vector<Var
   auto& prefix = args[1];
   auto& prefix_len = args[2];
   if (prefix.is_int_const() && prefix.int_const >= 0 && prefix.int_const->signed_fits_bits(50) &&
-      prefix_len.is_int_const() && prefix_len.int_const > 0 && prefix_len.int_const < 1024) {
+      prefix_len.is_int_const() && prefix_len.int_const > 0 && prefix_len.int_const->signed_fits_bits(16)) {
     prefix.unused();
     prefix_len.unused();
     StructData::PackOpcode opcode(prefix.int_const->to_long(), static_cast<int>(prefix_len.int_const->to_long()));
-    return AsmOp::Custom(origin, opcode.format_as_string(true) + " SDBEGINSQ", 0, 1);
+    return AsmOp::Custom(origin, opcode.format_as_slice() + " SDBEGINSQ", 0, 1);
   }
   err("slice.tryStripPrefix can be used only with constant arguments").fire(origin);
 }
@@ -1247,7 +1222,7 @@ static AsmOp compile_skip_bits_in_slice(std::vector<VarDescr>& res, std::vector<
   // same technique as for storeUint:
   // consecutive `s.skipBits(8).skipBits(const_var_16)` will be joined into a single 24
   // to track this, represent it as a separate fake instruction to be detected by optimizer later
-  if (len.is_int_const() && len.int_const >= 0 && len.int_const < 1024 && will_run_peephole()) {
+  if (len.is_int_const() && len.int_const >= 0 && G.settings.optimization_level >= 2) {
     len.unused();
     return AsmOp::Custom(origin, "MY_skip_bits " + len.int_const->to_dec_string(), 1);
   }
@@ -1325,10 +1300,9 @@ static AsmOp compile_dumpstk(std::vector<VarDescr>&, std::vector<VarDescr>&, Any
   return AsmOp::Custom(origin, "DUMPSTK", 0, 0);
 }
 
-// fun debug.printString(x: string): void   asm "STRDUMP";
+// fun debug.printString<T>(x: T): void   asm "STRDUMP";
 static AsmOp compile_strdump(std::vector<VarDescr>&, std::vector<VarDescr>&, AnyV origin) {
-  // a string (a parameter) is a TVM cell, which may be a snake string actually, it dumps the first chunk
-  return AsmOp::Custom(origin, "CTOS STRDUMP DROP", 1, 0);
+  return AsmOp::Custom(origin, "STRDUMP DROP", 1, 1);
 }
 
 // fun debug.print<T>(x: T): void;
@@ -1365,8 +1339,8 @@ static AsmOp compile_T_from_tuple(std::vector<VarDescr>& res, std::vector<VarDes
   return exec_op(origin, op_un_tuple, 1, n_slots);
 }
 
-// fun reflect.stackSizeOfObject<T>(anything: T): int;
-static AsmOp compile_reflect_stackSizeOfObject(std::vector<VarDescr>& res, std::vector<VarDescr>& args, AnyV origin) {
+// fun sizeof<T>(anything: T): int;        // (returns the number of stack elements)
+static AsmOp compile_any_object_sizeof(std::vector<VarDescr>& res, std::vector<VarDescr>& args, AnyV origin) {
   tolk_assert(res.size() == 1);
   int n = static_cast<int>(args.size());
   res[0].set_const(n);
@@ -1375,13 +1349,6 @@ static AsmOp compile_reflect_stackSizeOfObject(std::vector<VarDescr>& res, std::
   }
   return AsmOp::IntConst(origin, td::make_refint(n));
 }
-
-// fun reflect.stackSizeOf<T>(): int;
-std::vector<var_idx_t> generate_reflect_stackSizeOf(FunctionPtr called_f, CodeBlob& code, AnyV origin, const std::vector<std::vector<var_idx_t>>& args) {
-  TypePtr typeT = called_f->substitutedTs->typeT_at(0);
-  return {code.create_int(origin, typeT->get_width_on_stack(), "(stack-w)")};
-}
-
 
 // fun ton(amount: slice): coins; ton("0.05") replaced by 50000000 at compile-time
 // same for stringCrc32(constString: slice) and others
@@ -1399,12 +1366,6 @@ static AsmOp compile_push_null(std::vector<VarDescr>&, std::vector<VarDescr>&, A
 // fun __isNull<X>(X arg): bool
 static AsmOp compile_is_null(std::vector<VarDescr>& res, std::vector<VarDescr>& args, AnyV origin) {
   tolk_assert(args.size() == 1 && res.size() == 1);
-  auto &x = args[0], &r = res[0];
-  if (x.always_null() || x.always_not_null()) {
-    x.unused();
-    r.set_const(x.always_null() ? -1 : 0);
-    return push_const(origin, r.int_const);
-  }
   res[0].val = VarDescr::ValBool;
   return exec_op(origin, "ISNULL", 1, 1);
 }
@@ -1430,8 +1391,7 @@ GenerateOpsImpl generate_slice_loadAny;
 GenerateOpsImpl generate_T_fromCell;
 GenerateOpsImpl generate_T_forceLoadLazyObject;
 GenerateOpsImpl generate_slice_skipAny;
-GenerateOpsImpl generate_reflect_estimateSerializationOf;
-GenerateOpsImpl generate_reflect_serializationPrefixOf;
+GenerateOpsImpl generate_T_estimatePackSize;
 
 GenerateOpsImpl generate_createMessage;
 GenerateOpsImpl generate_createExternalLogMessage;
@@ -1487,7 +1447,6 @@ void define_builtins() {
   TypePtr Int = TypeDataInt::create();
   TypePtr Bool = TypeDataBool::create();
   TypePtr Slice = TypeDataSlice::create();
-  TypePtr String = TypeDataString::create();
   TypePtr Builder = TypeDataBuilder::create();
   TypePtr Address = TypeDataAddress::internal();
   TypePtr ArrayOfT = TypeDataArray::create(typeT);
@@ -1504,7 +1463,6 @@ void define_builtins() {
   // these types are defined in stdlib, currently unknown
   // see patch_builtins_after_stdlib_loaded() below
   TypePtr debug = TypeDataUnknown::create();
-  TypePtr reflect = TypeDataUnknown::create();
   TypePtr CellT = TypeDataUnknown::create();
   TypePtr PackOptions = TypeDataUnknown::create();
   TypePtr UnpackOptions = TypeDataUnknown::create();
@@ -1513,7 +1471,6 @@ void define_builtins() {
   TypePtr OutMessage = TypeDataUnknown::create();
   TypePtr AddressShardingOptions = TypeDataUnknown::create();
   TypePtr AutoDeployAddress = TypeDataUnknown::create();
-  TypePtr SourceLocation = TypeDataUnknown::create();
   const GenericsDeclaration* declTBody = new GenericsDeclaration(std::vector<GenericsDeclaration::ItemT>{{"TBody", nullptr}}, 0);
 
   // builtin operators
@@ -1632,10 +1589,10 @@ void define_builtins() {
                                 0);
   define_builtin_func("__InMessage.originalForwardFee", ParamsInt2, Int, nullptr,
                                 compile_calc_InMessage_originalForwardFee,
-                                FunctionData::flagMarkedAsPure);
+                                0);
   define_builtin_func("__InMessage.getInMsgParam", ParamsInt1, Int, nullptr,
                                 compile_calc_InMessage_getInMsgParam,
-                                FunctionData::flagMarkedAsPure);
+                                0);
   define_builtin_method("builder.__storeVarInt", Builder, {Builder, Int, Int, Bool}, Unit, nullptr,
                                 compile_store_varint,   // not exposed to stdlib, used in auto-serialization
                                 FunctionData::flagMarkedAsPure | FunctionData::flagHasMutateParams | FunctionData::flagAcceptsSelf | FunctionData::flagReturnsSelf);
@@ -1645,7 +1602,7 @@ void define_builtins() {
                                 {}, {1, 0});
   define_builtin_func("__condsel", ParamsInt3, Int, nullptr,
                               compile_ternary_as_condsel,
-                                FunctionData::flagMarkedAsPure);
+                                0);
 
   // compile-time only functions, evaluated essentially at compile-time, no runtime implementation
   // they are placed in stdlib and marked as `builtin`
@@ -1653,50 +1610,33 @@ void define_builtins() {
   define_builtin_func("ton", {TypeDataUnknown::create()}, TypeDataCoins::create(), nullptr,
                               compile_time_only_function,
                                 FunctionData::flagMarkedAsPure | FunctionData::flagCompileTimeVal);
-  define_builtin_func("stringCrc32", {String}, Int, nullptr,
+  define_builtin_func("stringCrc32", {TypeDataUnknown::create()}, TypeDataInt::create(), nullptr,
                               compile_time_only_function,
                                 FunctionData::flagMarkedAsPure | FunctionData::flagCompileTimeVal);
-  define_builtin_func("stringCrc16", {String}, Int, nullptr,
+  define_builtin_func("stringCrc16", {TypeDataUnknown::create()}, TypeDataInt::create(), nullptr,
                               compile_time_only_function,
                                 FunctionData::flagMarkedAsPure | FunctionData::flagCompileTimeVal);
-  define_builtin_func("stringSha256", {String}, Int, nullptr,
+  define_builtin_func("stringSha256", {TypeDataUnknown::create()}, TypeDataInt::create(), nullptr,
                               compile_time_only_function,
                                 FunctionData::flagMarkedAsPure | FunctionData::flagCompileTimeVal);
-  define_builtin_func("stringSha256_32", {String}, Int, nullptr,
+  define_builtin_func("stringSha256_32", {TypeDataUnknown::create()}, TypeDataInt::create(), nullptr,
                               compile_time_only_function,
                                 FunctionData::flagMarkedAsPure | FunctionData::flagCompileTimeVal);
-  define_builtin_func("stringToBase256", {String}, Int, nullptr,
+  define_builtin_func("stringToBase256", {TypeDataUnknown::create()}, TypeDataInt::create(), nullptr,
                               compile_time_only_function,
                                 FunctionData::flagMarkedAsPure | FunctionData::flagCompileTimeVal);
-  define_builtin_func("stringHexToSlice", {String}, Slice, nullptr,
+  define_builtin_func("stringHexToSlice", {TypeDataUnknown::create()}, TypeDataSlice::create(), nullptr,
                               compile_time_only_function,
                                 FunctionData::flagMarkedAsPure | FunctionData::flagCompileTimeVal);
-  define_builtin_func("address", {String}, TypeDataAddress::internal(), nullptr,
+  define_builtin_func("address", {TypeDataUnknown::create()}, TypeDataAddress::internal(), nullptr,
                               compile_time_only_function,
                                 FunctionData::flagMarkedAsPure | FunctionData::flagCompileTimeVal);
-
-  // string compile-time methods: "hello".crc32(), "hello".sha256(), etc.
-  define_builtin_method("string.crc32", String, {String}, Int, nullptr,
+  define_builtin_method("T.typeName", typeT, {}, TypeDataSlice::create(), declReceiverT,
                               compile_time_only_function,
-                                FunctionData::flagMarkedAsPure | FunctionData::flagCompileTimeVal | FunctionData::flagAcceptsSelf);
-  define_builtin_method("string.crc16", String, {String}, Int, nullptr,
+                                FunctionData::flagMarkedAsPure | FunctionData::flagCompileTimeVal | FunctionData::flagAllowAnyWidthT);
+  define_builtin_method("T.typeNameOfObject", typeT, {typeT}, TypeDataSlice::create(), declReceiverT,
                               compile_time_only_function,
-                                FunctionData::flagMarkedAsPure | FunctionData::flagCompileTimeVal | FunctionData::flagAcceptsSelf);
-  define_builtin_method("string.sha256", String, {String}, Int, nullptr,
-                              compile_time_only_function,
-                                FunctionData::flagMarkedAsPure | FunctionData::flagCompileTimeVal | FunctionData::flagAcceptsSelf);
-  define_builtin_method("string.sha256_32", String, {String}, Int, nullptr,
-                              compile_time_only_function,
-                                FunctionData::flagMarkedAsPure | FunctionData::flagCompileTimeVal | FunctionData::flagAcceptsSelf);
-  define_builtin_method("string.hexToSlice", String, {String}, Slice, nullptr,
-                              compile_time_only_function,
-                                FunctionData::flagMarkedAsPure | FunctionData::flagCompileTimeVal | FunctionData::flagAcceptsSelf);
-  define_builtin_method("string.toBase256", String, {String}, Int, nullptr,
-                              compile_time_only_function,
-                                FunctionData::flagMarkedAsPure | FunctionData::flagCompileTimeVal | FunctionData::flagAcceptsSelf);
-  define_builtin_method("string.literalSlice", String, {String}, Slice, nullptr,
-                              compile_time_only_function,
-                                FunctionData::flagMarkedAsPure | FunctionData::flagCompileTimeVal | FunctionData::flagAcceptsSelf);
+                                FunctionData::flagMarkedAsPure | FunctionData::flagCompileTimeVal | FunctionData::flagAcceptsSelf | FunctionData::flagAllowAnyWidthT);
 
   // array<T> — a TVM tuple under the hood
   // implemented as built-in functions to support variable-width T (not 1-slot values are backed by sub-tuples)
@@ -1780,83 +1720,58 @@ void define_builtins() {
                                 FunctionData::flagMarkedAsPure | FunctionData::flagHasMutateParams | FunctionData::flagAcceptsSelf | FunctionData::flagReturnsSelf);
   define_builtin_method("address.buildSameAddressInAnotherShard", Address, {Address, AddressShardingOptions}, Builder, nullptr,
                                 generate_address_buildInAnotherShard,
-                                FunctionData::flagMarkedAsPure | FunctionData::flagAcceptsSelf,
-                                {"self", "options"});
+                                FunctionData::flagMarkedAsPure | FunctionData::flagAcceptsSelf);
   define_builtin_method("address.calculateSameAddressInAnotherShard", Address, {Address, AddressShardingOptions}, Address, nullptr,
                                 generate_address_calculateInAnotherShard,
-                                FunctionData::flagMarkedAsPure | FunctionData::flagAcceptsSelf,
-                                {"self", "options"});
+                                FunctionData::flagMarkedAsPure | FunctionData::flagAcceptsSelf);
   define_builtin_method("debug.print", debug, {typeT}, Unit, declGenericT,
                                 compile_debug_print_to_string,
                                 FunctionData::flagAllowAnyWidthT);
-  define_builtin_method("debug.printString", debug, {String}, Unit, nullptr,
+  define_builtin_method("debug.printString", debug, {typeT}, Unit, declGenericT,
                                 compile_strdump,
                                 0);
   define_builtin_method("debug.dumpStack", debug, {}, Unit, nullptr,
                                 compile_dumpstk,
                                 0);
-
-  // reflect — compile-time type introspection;
-  // a couple of its methods are "consteval" and can be used in constants / fields defaults / etc.
-  define_builtin_method("reflect.typeNameOf", reflect, {}, String, declGenericT,
-                              compile_time_only_function,
-                                FunctionData::flagMarkedAsPure | FunctionData::flagCompileTimeVal | FunctionData::flagAllowAnyWidthT);
-  define_builtin_method("reflect.typeNameOfObject", reflect, {typeT}, String, declGenericT,
-                              compile_time_only_function,
-                                FunctionData::flagMarkedAsPure | FunctionData::flagCompileTimeVal | FunctionData::flagAllowAnyWidthT);
-  define_builtin_method("reflect.stackSizeOf", reflect, {}, Int, declGenericT,
-                                generate_reflect_stackSizeOf,
+  define_builtin_func("sizeof", {typeT}, TypeDataInt::create(), declGenericT,
+                                compile_any_object_sizeof,
                                 FunctionData::flagMarkedAsPure | FunctionData::flagAllowAnyWidthT);
-  define_builtin_method("reflect.stackSizeOfObject", reflect, {typeT}, Int, declGenericT,
-                                compile_reflect_stackSizeOfObject,
-                                FunctionData::flagMarkedAsPure | FunctionData::flagAllowAnyWidthT);
-  define_builtin_method("reflect.serializationPrefixOf", reflect, {}, TypeDataTensor::create({Int, Int}), declGenericT,
-                                generate_reflect_serializationPrefixOf,
-                                FunctionData::flagMarkedAsPure | FunctionData::flagAllowAnyWidthT);
-  define_builtin_method("reflect.estimateSerializationOf", typeT, {}, TypeDataTensor::create({Int, Int, Int, Int}), declGenericT,
-                                generate_reflect_estimateSerializationOf,
-                                FunctionData::flagMarkedAsPure | FunctionData::flagAllowAnyWidthT);
-  define_builtin_method("reflect.sourceLocation", reflect, {}, SourceLocation, nullptr,
-                                compile_time_only_function,
-                                FunctionData::flagMarkedAsPure | FunctionData::flagCompileTimeVal);
-  define_builtin_method("reflect.sourceLocationAsString", reflect, {}, String, nullptr,
-                                compile_time_only_function,
-                                FunctionData::flagMarkedAsPure | FunctionData::flagCompileTimeVal);
 
   // serialization/deserialization methods to/from cells (or, more low-level, slices/builders)
   // they work with structs (or, more low-level, with arbitrary types)
   define_builtin_method("T.toCell", typeT, {typeT, PackOptions}, CellT, declReceiverT,
                                 generate_T_toCell,
-                                FunctionData::flagMarkedAsPure | FunctionData::flagAcceptsSelf | FunctionData::flagAllowAnyWidthT,
-                                {"self", "options"});
+                                FunctionData::flagMarkedAsPure | FunctionData::flagAcceptsSelf | FunctionData::flagAllowAnyWidthT);
   define_builtin_method("T.fromCell", typeT, {TypeDataCell::create(), UnpackOptions}, typeT, declReceiverT,
                                 generate_T_fromCell,
-                                FunctionData::flagMarkedAsPure | FunctionData::flagAllowAnyWidthT,
-                                {"packedCell", "options"});
+                                FunctionData::flagMarkedAsPure | FunctionData::flagAllowAnyWidthT);
   define_builtin_method("T.fromSlice", typeT, {Slice, UnpackOptions}, typeT, declReceiverT,
                                 generate_T_fromSlice,
-                                FunctionData::flagMarkedAsPure | FunctionData::flagAllowAnyWidthT,
-                                {"rawSlice", "options"});
+                                FunctionData::flagMarkedAsPure | FunctionData::flagAllowAnyWidthT);
+  define_builtin_method("T.estimatePackSize", typeT, {}, TypeDataTensor::create({TypeDataInt::create(), TypeDataInt::create(), TypeDataInt::create(), TypeDataInt::create()}), declReceiverT,
+                                generate_T_estimatePackSize,
+                                FunctionData::flagMarkedAsPure | FunctionData::flagAllowAnyWidthT);
+  define_builtin_method("T.getDeclaredPackPrefix", typeT, {}, Int, declReceiverT,
+                                compile_time_only_function,
+                                FunctionData::flagMarkedAsPure | FunctionData::flagCompileTimeVal | FunctionData::flagAllowAnyWidthT);
+  define_builtin_method("T.getDeclaredPackPrefixLen", typeT, {}, Int, declReceiverT,
+                                compile_time_only_function,
+                                FunctionData::flagMarkedAsPure | FunctionData::flagCompileTimeVal | FunctionData::flagAllowAnyWidthT);
   define_builtin_method("T.forceLoadLazyObject", typeT, {typeT}, Slice, declReceiverT,
                                 generate_T_forceLoadLazyObject,
-                                FunctionData::flagMarkedAsPure | FunctionData::flagAcceptsSelf | FunctionData::flagAllowAnyWidthT,
-                                {"self"});
+                                FunctionData::flagMarkedAsPure | FunctionData::flagAcceptsSelf | FunctionData::flagAllowAnyWidthT);
   define_builtin_method("Cell<T>.load", CellT, {CellT, UnpackOptions}, typeT, declReceiverT,
                                 generate_T_fromCell,
-                                FunctionData::flagMarkedAsPure | FunctionData::flagAcceptsSelf | FunctionData::flagAllowAnyWidthT,
-                                {"self", "options"});
+                                FunctionData::flagMarkedAsPure | FunctionData::flagAcceptsSelf | FunctionData::flagAllowAnyWidthT);
   define_builtin_method("slice.loadAny", Slice, {Slice, UnpackOptions}, typeT, declGenericT,
                                 generate_slice_loadAny,
-                                FunctionData::flagMarkedAsPure | FunctionData::flagAcceptsSelf | FunctionData::flagHasMutateParams | FunctionData::flagAllowAnyWidthT,
-                                {"self", "options"});
+                                FunctionData::flagMarkedAsPure | FunctionData::flagAcceptsSelf | FunctionData::flagHasMutateParams | FunctionData::flagAllowAnyWidthT);
   define_builtin_method("slice.skipAny", Slice, {Slice, UnpackOptions}, Slice, declGenericT,
                                 generate_slice_skipAny,
-                                FunctionData::flagMarkedAsPure | FunctionData::flagAcceptsSelf | FunctionData::flagReturnsSelf | FunctionData::flagHasMutateParams | FunctionData::flagAllowAnyWidthT,
-                                {"self", "options"});
+                                FunctionData::flagMarkedAsPure | FunctionData::flagAcceptsSelf | FunctionData::flagReturnsSelf | FunctionData::flagHasMutateParams | FunctionData::flagAllowAnyWidthT);
   define_builtin_method("builder.storeAny", Builder, {Builder, typeT, PackOptions}, Builder, declGenericT,
                                 generate_builder_storeAny,
-                                FunctionData::flagMarkedAsPure | FunctionData::flagAcceptsSelf | FunctionData::flagReturnsSelf | FunctionData::flagHasMutateParams | FunctionData::flagAllowAnyWidthT,
-                                {"self", "v", "options"});
+                                FunctionData::flagMarkedAsPure | FunctionData::flagAcceptsSelf | FunctionData::flagReturnsSelf | FunctionData::flagHasMutateParams | FunctionData::flagAllowAnyWidthT);
   define_builtin_method("T.toTuple", typeT, {typeT}, TypeDataArray::create(TypeDataUnknown::create()), declReceiverT,
                                 compile_T_to_tuple,
                                 FunctionData::flagMarkedAsPure | FunctionData::flagAcceptsSelf | FunctionData::flagAllowAnyWidthT);
@@ -1866,35 +1781,30 @@ void define_builtins() {
 
   define_builtin_func("createMessage", {CreateMessageOptions}, OutMessage, declTBody,
                                 generate_createMessage,
-                                FunctionData::flagMarkedAsPure | FunctionData::flagAllowAnyWidthT,
-                                {"options"});
+                                FunctionData::flagAllowAnyWidthT);
   define_builtin_func("createExternalLogMessage", {CreateExternalLogMessageOptions}, OutMessage, declTBody,
                                 generate_createExternalLogMessage,
-                                FunctionData::flagMarkedAsPure | FunctionData::flagAllowAnyWidthT,
-                                {"options"});
+                                FunctionData::flagAllowAnyWidthT);
   define_builtin_method("AutoDeployAddress.buildAddress", AutoDeployAddress, {AutoDeployAddress}, Builder, nullptr,
                                 generate_AutoDeployAddress_buildAddress,
-                                FunctionData::flagMarkedAsPure | FunctionData::flagAcceptsSelf,
-                                {"self"});
+                                FunctionData::flagMarkedAsPure | FunctionData::flagAcceptsSelf);
   define_builtin_method("AutoDeployAddress.calculateAddress", AutoDeployAddress, {AutoDeployAddress}, Address, nullptr,
                                 generate_AutoDeployAddress_calculateAddress,
-                                FunctionData::flagMarkedAsPure | FunctionData::flagAcceptsSelf,
-                                {"self"});
+                                FunctionData::flagMarkedAsPure | FunctionData::flagAcceptsSelf);
   define_builtin_method("AutoDeployAddress.addressMatches", AutoDeployAddress, {AutoDeployAddress, Address}, Bool, nullptr,
                                 generate_AutoDeployAddress_addressMatches,
-                                FunctionData::flagMarkedAsPure | FunctionData::flagAcceptsSelf,
-                                {"self", "addr"});
+                                FunctionData::flagMarkedAsPure | FunctionData::flagAcceptsSelf);
 
   // functions not presented in stdlib at all
   // used in tolk-tester to check/expose internal compiler state
   // each of them is handled in a special way, search by its name
-  define_builtin_func("__expect_type", {typeT, String}, Unit, declGenericT,
+  define_builtin_func("__expect_type", {typeT, Slice}, Unit, declGenericT,
                                 compile_expect_type,
                                 FunctionData::flagMarkedAsPure | FunctionData::flagAllowAnyWidthT);
   define_builtin_func("__expect_inline", {Bool}, Unit, nullptr,
                                 compile_expect_type,
                                 FunctionData::flagMarkedAsPure);
-  define_builtin_func("__expect_lazy", {String}, Unit, nullptr,
+  define_builtin_func("__expect_lazy", {Slice}, Unit, nullptr,
                                 compile_expect_type,
                                 FunctionData::flagMarkedAsPure);
 
@@ -1917,80 +1827,61 @@ void define_builtins() {
                                 FunctionData::flagMarkedAsPure | FunctionData::flagAllowAnyWidthT);
   define_builtin_method("map<K,V>.exists", MapKV, {MapKV, TKey}, TypeDataBool::create(), declReceiverMapKV,
                                 generate_mapKV_exists,
-                                FunctionData::flagMarkedAsPure | FunctionData::flagAcceptsSelf | FunctionData::flagAllowAnyWidthT,
-                                {"self", "key"});
+                                FunctionData::flagMarkedAsPure | FunctionData::flagAcceptsSelf | FunctionData::flagAllowAnyWidthT);
   define_builtin_method("map<K,V>.get", MapKV, {MapKV, TKey}, LookupResultT, declReceiverMapKV,
                                 generate_mapKV_get,
-                                FunctionData::flagMarkedAsPure | FunctionData::flagAcceptsSelf | FunctionData::flagAllowAnyWidthT,
-                                {"self", "key"});
+                                FunctionData::flagMarkedAsPure | FunctionData::flagAcceptsSelf | FunctionData::flagAllowAnyWidthT);
   define_builtin_method("map<K,V>.mustGet", MapKV, {MapKV, TKey, TypeDataInt::create()}, TValue, declReceiverMapKV,
                                 generate_mapKV_mustGet,
-                                FunctionData::flagMarkedAsPure | FunctionData::flagAcceptsSelf | FunctionData::flagAllowAnyWidthT,
-                                {"self", "key", "throwIfNotFound"});
+                                FunctionData::flagMarkedAsPure | FunctionData::flagAcceptsSelf | FunctionData::flagAllowAnyWidthT);
   define_builtin_method("map<K,V>.set", MapKV, {MapKV, TKey, TValue}, TypeDataVoid::create(), declReceiverMapKV,
                                 generate_mapKV_set,
-                                FunctionData::flagMarkedAsPure | FunctionData::flagAcceptsSelf | FunctionData::flagHasMutateParams | FunctionData::flagAllowAnyWidthT | FunctionData::flagReturnsSelf,
-                                {"self", "key", "value"});
+                                FunctionData::flagMarkedAsPure | FunctionData::flagAcceptsSelf | FunctionData::flagHasMutateParams | FunctionData::flagAllowAnyWidthT | FunctionData::flagReturnsSelf);
   define_builtin_method("map<K,V>.setAndGetPrevious", MapKV, {MapKV, TKey, TValue}, LookupResultT, declReceiverMapKV,
                                 generate_mapKV_setGet,
-                                FunctionData::flagMarkedAsPure | FunctionData::flagAcceptsSelf | FunctionData::flagHasMutateParams | FunctionData::flagAllowAnyWidthT,
-                                {"self", "key", "value"});
+                                FunctionData::flagMarkedAsPure | FunctionData::flagAcceptsSelf | FunctionData::flagHasMutateParams | FunctionData::flagAllowAnyWidthT);
   define_builtin_method("map<K,V>.replaceIfExists", MapKV, {MapKV, TKey, TValue}, TypeDataBool::create(), declReceiverMapKV,
                                 generate_mapKV_replace,
-                                FunctionData::flagMarkedAsPure | FunctionData::flagAcceptsSelf | FunctionData::flagHasMutateParams | FunctionData::flagAllowAnyWidthT,
-                                {"self", "key", "value"});
+                                FunctionData::flagMarkedAsPure | FunctionData::flagAcceptsSelf | FunctionData::flagHasMutateParams | FunctionData::flagAllowAnyWidthT);
   define_builtin_method("map<K,V>.replaceAndGetPrevious", MapKV, {MapKV, TKey, TValue}, LookupResultT, declReceiverMapKV,
                                 generate_mapKV_replaceGet,
-                                FunctionData::flagMarkedAsPure | FunctionData::flagAcceptsSelf | FunctionData::flagHasMutateParams | FunctionData::flagAllowAnyWidthT,
-                                {"self", "key", "value"});
+                                FunctionData::flagMarkedAsPure | FunctionData::flagAcceptsSelf | FunctionData::flagHasMutateParams | FunctionData::flagAllowAnyWidthT);
   define_builtin_method("map<K,V>.addIfNotExists", MapKV, {MapKV, TKey, TValue}, TypeDataBool::create(), declReceiverMapKV,
                                 generate_mapKV_add,
-                                FunctionData::flagMarkedAsPure | FunctionData::flagAcceptsSelf | FunctionData::flagHasMutateParams | FunctionData::flagAllowAnyWidthT,
-                                {"self", "key", "value"});
+                                FunctionData::flagMarkedAsPure | FunctionData::flagAcceptsSelf | FunctionData::flagHasMutateParams | FunctionData::flagAllowAnyWidthT);
   define_builtin_method("map<K,V>.addOrGetExisting", MapKV, {MapKV, TKey, TValue}, LookupResultT, declReceiverMapKV,
                                 generate_mapKV_addGet,
-                                FunctionData::flagMarkedAsPure | FunctionData::flagAcceptsSelf | FunctionData::flagHasMutateParams | FunctionData::flagAllowAnyWidthT,
-                                {"self", "key", "value"});
+                                FunctionData::flagMarkedAsPure | FunctionData::flagAcceptsSelf | FunctionData::flagHasMutateParams | FunctionData::flagAllowAnyWidthT);
   define_builtin_method("map<K,V>.delete", MapKV, {MapKV, TKey}, TypeDataBool::create(), declReceiverMapKV,
                                 generate_mapKV_del,
-                                FunctionData::flagMarkedAsPure | FunctionData::flagAcceptsSelf | FunctionData::flagHasMutateParams | FunctionData::flagAllowAnyWidthT,
-                                {"self", "key"});
+                                FunctionData::flagMarkedAsPure | FunctionData::flagAcceptsSelf | FunctionData::flagHasMutateParams | FunctionData::flagAllowAnyWidthT);
   define_builtin_method("map<K,V>.deleteAndGetDeleted", MapKV, {MapKV, TKey}, LookupResultT, declReceiverMapKV,
                                 generate_mapKV_delGet,
-                                FunctionData::flagMarkedAsPure | FunctionData::flagAcceptsSelf | FunctionData::flagHasMutateParams | FunctionData::flagAllowAnyWidthT,
-                                {"self", "key"});
+                                FunctionData::flagMarkedAsPure | FunctionData::flagAcceptsSelf | FunctionData::flagHasMutateParams | FunctionData::flagAllowAnyWidthT);
   define_builtin_method("map<K,V>.findFirst", MapKV, {MapKV}, EntryKV, declReceiverMapKV,
                                 generate_mapKV_findFirst,
-                                FunctionData::flagMarkedAsPure | FunctionData::flagAcceptsSelf | FunctionData::flagAllowAnyWidthT,
-                                {"self"});
+                                FunctionData::flagMarkedAsPure | FunctionData::flagAcceptsSelf | FunctionData::flagAllowAnyWidthT);
   define_builtin_method("map<K,V>.findLast", MapKV, {MapKV}, EntryKV, declReceiverMapKV,
                                 generate_mapKV_findLast,
-                                FunctionData::flagMarkedAsPure | FunctionData::flagAcceptsSelf | FunctionData::flagAllowAnyWidthT,
-                                {"self"});
+                                FunctionData::flagMarkedAsPure | FunctionData::flagAcceptsSelf | FunctionData::flagAllowAnyWidthT);
   define_builtin_method("map<K,V>.findKeyGreater", MapKV, {MapKV, TKey}, EntryKV, declReceiverMapKV,
                                 generate_mapKV_findKeyGreater,
-                                FunctionData::flagMarkedAsPure | FunctionData::flagAcceptsSelf | FunctionData::flagAllowAnyWidthT,
-                                {"self", "pivotKey"});
+                                FunctionData::flagMarkedAsPure | FunctionData::flagAcceptsSelf | FunctionData::flagAllowAnyWidthT);
   define_builtin_method("map<K,V>.findKeyGreaterOrEqual", MapKV, {MapKV, TKey}, EntryKV, declReceiverMapKV,
                                 generate_mapKV_findKeyGreaterOrEqual,
-                                FunctionData::flagMarkedAsPure | FunctionData::flagAcceptsSelf | FunctionData::flagAllowAnyWidthT,
-                                {"self", "pivotKey"});
+                                FunctionData::flagMarkedAsPure | FunctionData::flagAcceptsSelf | FunctionData::flagAllowAnyWidthT);
   define_builtin_method("map<K,V>.findKeyLess", MapKV, {MapKV, TKey}, EntryKV, declReceiverMapKV,
                                 generate_mapKV_findKeyLess,
-                                FunctionData::flagMarkedAsPure | FunctionData::flagAcceptsSelf | FunctionData::flagAllowAnyWidthT,
-                                {"self", "pivotKey"});
+                                FunctionData::flagMarkedAsPure | FunctionData::flagAcceptsSelf | FunctionData::flagAllowAnyWidthT);
   define_builtin_method("map<K,V>.findKeyLessOrEqual", MapKV, {MapKV, TKey}, EntryKV, declReceiverMapKV,
                                 generate_mapKV_findKeyLessOrEqual,
-                                FunctionData::flagMarkedAsPure | FunctionData::flagAcceptsSelf | FunctionData::flagAllowAnyWidthT,
-                                {"self", "pivotKey"});
+                                FunctionData::flagMarkedAsPure | FunctionData::flagAcceptsSelf | FunctionData::flagAllowAnyWidthT);
   define_builtin_method("map<K,V>.iterateNext", MapKV, {MapKV, EntryKV}, EntryKV, declReceiverMapKV,
                                 generate_mapKV_iterateNext,
-                                FunctionData::flagMarkedAsPure | FunctionData::flagAcceptsSelf | FunctionData::flagAllowAnyWidthT,
-                                {"self", "current"});
+                                FunctionData::flagMarkedAsPure | FunctionData::flagAcceptsSelf | FunctionData::flagAllowAnyWidthT);
   define_builtin_method("map<K,V>.iteratePrev", MapKV, {MapKV, EntryKV}, EntryKV, declReceiverMapKV,
                                 generate_mapKV_iteratePrev,
-                                FunctionData::flagMarkedAsPure | FunctionData::flagAcceptsSelf | FunctionData::flagAllowAnyWidthT,
-                                {"self", "current"});
+                                FunctionData::flagMarkedAsPure | FunctionData::flagAcceptsSelf | FunctionData::flagAllowAnyWidthT);
 
   // low-level functions that actually emit TVM assembly, they work on a "dict" level
   TypePtr PlainDict = TypeDataCell::create();
@@ -2000,35 +1891,35 @@ void define_builtins() {
   TypePtr LookupSliceFound = TypeDataTensor::create({TypeDataSlice::create(), TypeDataInt::create()});
 
   define_builtin_func("__dict.get", {KeySliceOrInt, PlainDict, TypeDataInt::create()}, LookupSliceFound, nullptr,
-                                  compile_dict_get, FunctionData::flagMarkedAsPure);
+                                  compile_dict_get, 0);
   define_builtin_func("__dict.getMin", {PlainDict}, TypeDataTensor::create({ValueSlice, KeySliceOrInt, ValueFound}), nullptr,
-                                  compile_dict_getMin, FunctionData::flagMarkedAsPure);
+                                  compile_dict_getMin, 0);
   define_builtin_func("__dict.getMax", {PlainDict}, TypeDataTensor::create({ValueSlice, KeySliceOrInt, ValueFound}), nullptr,
-                                  compile_dict_getMax, FunctionData::flagMarkedAsPure);
+                                  compile_dict_getMax, 0);
   define_builtin_func("__dict.getNext", {KeySliceOrInt, TypeDataSlice::create(), PlainDict, TypeDataInt::create()}, TypeDataTensor::create({PlainDict, TypeDataBool::create()}), nullptr,
-                                  compile_dict_getNext, FunctionData::flagMarkedAsPure);
+                                  compile_dict_getNext, 0);
   define_builtin_func("__dict.getNextEq", {KeySliceOrInt, TypeDataSlice::create(), PlainDict, TypeDataInt::create()}, TypeDataTensor::create({PlainDict, TypeDataBool::create()}), nullptr,
-                                  compile_dict_getNextEq, FunctionData::flagMarkedAsPure);
+                                  compile_dict_getNextEq, 0);
   define_builtin_func("__dict.getPrev", {KeySliceOrInt, TypeDataSlice::create(), PlainDict, TypeDataInt::create()}, TypeDataTensor::create({PlainDict, TypeDataBool::create()}), nullptr,
-                                  compile_dict_getPrev, FunctionData::flagMarkedAsPure);
+                                  compile_dict_getPrev, 0);
   define_builtin_func("__dict.getPrevEq", {KeySliceOrInt, TypeDataSlice::create(), PlainDict, TypeDataInt::create()}, TypeDataTensor::create({PlainDict, TypeDataBool::create()}), nullptr,
-                                  compile_dict_getPrevEq, FunctionData::flagMarkedAsPure);
+                                  compile_dict_getPrevEq, 0);
   define_builtin_func("__dict.set", {KeySliceOrInt, TypeDataSlice::create(), PlainDict, TypeDataInt::create()}, PlainDict, nullptr,
-                                  compile_dict_set, FunctionData::flagMarkedAsPure);
+                                  compile_dict_set, 0);
   define_builtin_func("__dict.setGet", {KeySliceOrInt, TypeDataSlice::create(), PlainDict, TypeDataInt::create()}, TypeDataTensor::create({PlainDict, LookupSliceFound}), nullptr,
-                                  compile_dict_setGet, FunctionData::flagMarkedAsPure);
+                                  compile_dict_setGet, 0);
   define_builtin_func("__dict.replace", {KeySliceOrInt, TypeDataSlice::create(), PlainDict, TypeDataInt::create()}, TypeDataTensor::create({PlainDict, TypeDataBool::create()}), nullptr,
-                                  compile_dict_replace, FunctionData::flagMarkedAsPure);
+                                  compile_dict_replace, 0);
   define_builtin_func("__dict.replaceGet", {KeySliceOrInt, TypeDataSlice::create(), PlainDict, TypeDataInt::create()}, TypeDataTensor::create({PlainDict, LookupSliceFound}), nullptr,
-                                  compile_dict_replaceGet, FunctionData::flagMarkedAsPure);
+                                  compile_dict_replaceGet, 0);
   define_builtin_func("__dict.add", {KeySliceOrInt, TypeDataSlice::create(), PlainDict, TypeDataInt::create()}, TypeDataTensor::create({PlainDict, TypeDataBool::create()}), nullptr,
-                                  compile_dict_add, FunctionData::flagMarkedAsPure);
+                                  compile_dict_add, 0);
   define_builtin_func("__dict.addGet", {KeySliceOrInt, TypeDataSlice::create(), PlainDict, TypeDataInt::create()}, TypeDataTensor::create({PlainDict, LookupSliceFound}), nullptr,
-                                  compile_dict_addGet, FunctionData::flagMarkedAsPure);
+                                  compile_dict_addGet, 0);
   define_builtin_func("__dict.del", {KeySliceOrInt, TypeDataSlice::create(), PlainDict, TypeDataInt::create()}, TypeDataTensor::create({PlainDict, TypeDataBool::create()}), nullptr,
-                                  compile_dict_del, FunctionData::flagMarkedAsPure);
+                                  compile_dict_del, 0);
   define_builtin_func("__dict.delGet", {KeySliceOrInt, TypeDataSlice::create(), PlainDict, TypeDataInt::create()}, TypeDataTensor::create({PlainDict, LookupSliceFound}), nullptr,
-                                  compile_dict_delGet, FunctionData::flagMarkedAsPure);
+                                  compile_dict_delGet, 0);
 }
 
 // there are some built-in functions that operate on types declared in stdlib (like Cell<T>)
@@ -2043,23 +1934,6 @@ void patch_builtins_after_stdlib_loaded() {
   lookup_function("debug.print")->mutate()->receiver_type = debug;
   lookup_function("debug.printString")->mutate()->receiver_type = debug;
   lookup_function("debug.dumpStack")->mutate()->receiver_type = debug;
-
-  const Symbol* sym_reflect = lookup_global_symbol("reflect");
-  if (sym_reflect) {   // if `@stdlib/reflect` was imported from somewhere (it couldn't be used without import)
-    TypePtr reflect = TypeDataStruct::create(sym_reflect->try_as<StructPtr>());
-    lookup_function("reflect.typeNameOf")->mutate()->receiver_type = reflect;
-    lookup_function("reflect.typeNameOfObject")->mutate()->receiver_type = reflect;
-    lookup_function("reflect.stackSizeOf")->mutate()->receiver_type = reflect;
-    lookup_function("reflect.stackSizeOfObject")->mutate()->receiver_type = reflect;
-    lookup_function("reflect.serializationPrefixOf")->mutate()->receiver_type = reflect;
-    lookup_function("reflect.estimateSerializationOf")->mutate()->receiver_type = reflect;
-
-    StructPtr struct_ref_SourceLocation = lookup_global_symbol("SourceLocation")->try_as<StructPtr>();
-    TypePtr SourceLocation = TypeDataStruct::create(struct_ref_SourceLocation);
-    lookup_function("reflect.sourceLocation")->mutate()->declared_return_type = SourceLocation;
-    lookup_function("reflect.sourceLocation")->mutate()->receiver_type = reflect;
-    lookup_function("reflect.sourceLocationAsString")->mutate()->receiver_type = reflect;
-  }
 
   StructPtr struct_ref_AddressShardingOptions = lookup_global_symbol("AddressShardingOptions")->try_as<StructPtr>();
   StructPtr struct_ref_AutoDeployAddress = lookup_global_symbol("AutoDeployAddress")->try_as<StructPtr>();

@@ -4,16 +4,14 @@ struct Point {
 }
 
 fun main() {
-    [] as [];                           // ok
-    [] as []?;                          // ok
-    [] as [] | int;                     // ok
-    [] as array<unknown>;               // ok
-    [] as array<array<int>>;            // ok
-    [] as array<array<int>>?;           // ok
-    [] as array<array<int>> | int;      // ok
-    [] as lisp_list<int>;               // ok
-    [] as lisp_list<int>?;              // ok
-    [] as lisp_list<int> | int;         // ok
+    // ok
+    [] as [];
+    [] as []?;
+    [] as [] | int;
+    [] as array<unknown>;
+    [] as array<array<int>>;
+    [] as array<array<int>>?;
+    [] as array<array<int>> | int;
     // err
     [] as Point | int;
 }
@@ -21,5 +19,4 @@ fun main() {
 /**
 @compilation_should_fail
 @stderr type `array<unknown>` can not be cast to `Point | int`
-@stderr_avoid ok
  */

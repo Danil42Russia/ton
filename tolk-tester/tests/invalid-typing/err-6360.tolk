@@ -1,4 +1,4 @@
-fun autoInferIntOrString() {
+fun autoInferIntOrSlice() {
     if ([0].get(0)) {
         return [1,2,3];
     }
@@ -7,5 +7,5 @@ fun autoInferIntOrString() {
 
 /**
 @compilation_should_fail
-@stderr function `autoInferIntOrString` calculated return type is `array<int> | array<string>`
+@stderr function `autoInferIntOrSlice` calculated return type is `array<int> | array<slice>`
  */

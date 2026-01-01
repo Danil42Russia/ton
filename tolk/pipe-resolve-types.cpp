@@ -19,7 +19,6 @@
 #include "compilation-errors.h"
 #include "compiler-state.h"
 #include "generics-helpers.h"
-#include "contract-directive.h"
 #include "type-system.h"
 #include <charconv>
 
@@ -49,8 +48,8 @@ void patch_builtins_after_stdlib_loaded();
  * Example: `type A<T> = Ok<T>`, then `Ok<T>` is not ready yet, it's left as TypeDataGenericTypeWithTs.
  */
 
-static thread_local std::unordered_map<StructPtr, bool> visited_structs;
-static thread_local std::unordered_map<AliasDefPtr, bool> visited_aliases;
+static std::unordered_map<StructPtr, bool> visited_structs;
+static std::unordered_map<AliasDefPtr, bool> visited_aliases;
 
 static Error err_unknown_type_name(std::string_view text) {
   if (text == "auto") {
@@ -105,9 +104,6 @@ static TypePtr try_parse_predefined_type(std::string_view str) {
       if (str == "slice") return TypeDataSlice::create();
       if (str == "coins") return TypeDataCoins::create();
       if (str == "never") return TypeDataNever::create();
-      break;
-    case 6:
-      if (str == "string") return TypeDataString::create();
       break;
     case 7:
       if (str == "builder") return TypeDataBuilder::create();
@@ -188,9 +184,8 @@ class TypeNodesVisitorResolver {
         }
         if (const Symbol* sym = lookup_global_symbol(text)) {
           if (TypePtr custom_type = try_resolve_user_defined_type(cur_f, v->range, sym, allow_without_type_arguments)) {
-            bool already_resolved = v->resolved_type != nullptr;
             bool allow_no_import = sym->is_builtin() || sym->ident_anchor->range.is_file_id_same_or_stdlib_common(v->range);
-            if (!allow_no_import && !already_resolved) {
+            if (!allow_no_import) {
               sym->check_import_exists_when_used_from(cur_f, v);
             }
             return custom_type;
@@ -266,26 +261,20 @@ class TypeNodesVisitorResolver {
   // example: `var w: KKK`, nullptr will be returned
   static TypePtr try_resolve_user_defined_type(FunctionPtr cur_f, SrcRange range, const Symbol* sym, bool allow_without_type_arguments) {
     if (AliasDefPtr alias_ref = sym->try_as<AliasDefPtr>()) {
+      if (alias_ref->is_generic_alias() && !allow_without_type_arguments) {
+        err_generic_type_used_without_T(alias_ref->as_human_readable()).fire(range, cur_f);
+      }
       if (!visited_aliases.contains(alias_ref)) {
         visit_symbol(alias_ref);
-      }
-      if (alias_ref->is_generic_alias() && !allow_without_type_arguments) {
-        if (alias_ref->genericTs->size_no_defaults() == 0) {    // `type U<T = int>`: use all defaults
-          return instantiate_generic_type_or_fire(cur_f, range, TypeDataAlias::create(alias_ref), {});
-        }
-        err_generic_type_used_without_T(alias_ref->as_human_readable()).fire(range, cur_f);
       }
       return TypeDataAlias::create(alias_ref);
     }
     if (StructPtr struct_ref = sym->try_as<StructPtr>()) {
+      if (struct_ref->is_generic_struct() && !allow_without_type_arguments) {
+        err_generic_type_used_without_T(struct_ref->as_human_readable()).fire(range, cur_f);
+      }
       if (!visited_structs.contains(struct_ref)) {
         visit_symbol(struct_ref);
-      }
-      if (struct_ref->is_generic_struct() && !allow_without_type_arguments) {
-        if (struct_ref->genericTs->size_no_defaults() == 0) {   // `struct Resp<T = cell>`: use all defaults
-          return instantiate_generic_type_or_fire(cur_f, range, TypeDataStruct::create(struct_ref), {});
-        }
-        err_generic_type_used_without_T(struct_ref->as_human_readable()).fire(range, cur_f);
       }
       return TypeDataStruct::create(struct_ref);
     }
@@ -399,7 +388,7 @@ public:
   }
 
   static void visit_symbol(AliasDefPtr alias_ref) {
-    static thread_local std::vector<AliasDefPtr> called_stack;
+    static std::vector<AliasDefPtr> called_stack;
 
     // prevent recursion like `type A = B; type B = A` (we can't create TypeDataAlias without a resolved underlying type)
     bool contains = std::find(called_stack.begin(), called_stack.end(), alias_ref) != called_stack.end();
@@ -528,8 +517,7 @@ class ResolveTypesInsideFunctionVisitor final : public ASTVisitorFunctionBody {
           }
           obj_type_node = createV<ast_type_triangle_args>(obj_ref->range, std::move(inner_and_args));
         }
-        // allow without type arguments, like `Maybe.none()` for `type Maybe<T>`, type arguments will be inferred
-        TypePtr type_as_reference = finalize_type_node(obj_type_node, true);
+        TypePtr type_as_reference = finalize_type_node(obj_type_node);
         const Symbol* type_as_symbol = new TypeReferenceUsedAsSymbol(static_cast<std::string>(obj_type_name), obj_ref->get_identifier(), type_as_reference);
         obj_ref->mutate()->assign_sym(type_as_symbol);
       }
@@ -666,18 +654,6 @@ public:
       enum_ref->mutate()->assign_resolved_colon_type(colon_type); // later it will be checked to be intN
     }
   }
-
-  void start_visiting_contract_directive(SrcFilePtr file) {
-    type_nodes_visitor = TypeNodesVisitorResolver(nullptr, nullptr, nullptr, false);
-
-    const ContractDirective* d = file->contract_directive;
-
-    if (d->incomingMessages)      finalize_type_node(d->incomingMessages);
-    if (d->incomingExternal)      finalize_type_node(d->incomingExternal);
-    if (d->storage)               finalize_type_node(d->storage);
-    if (d->storageAtDeployment)   finalize_type_node(d->storageAtDeployment);
-    if (d->forceAbiExport)        finalize_type_node(d->forceAbiExport);
-  }
 };
 
 // prevent recursion like `struct A { field: A }`;
@@ -687,13 +663,7 @@ public:
 class InfiniteStructSizeDetector {
   // `struct A { next: array<A> }` is okay, since the nested `A` is not on a stack, it's in a tuple
   static bool is_type_stored_not_on_a_stack(TypePtr type) {
-    if (type->try_as<TypeDataMapKV>() || type->try_as<TypeDataArray>() || type->try_as<TypeDataShapedTuple>()) {
-      return true;
-    }
-    if (const TypeDataUnion* t_union = type->try_as<TypeDataUnion>()) {
-      return !t_union->has_genericT_inside() && t_union->or_null && is_type_stored_not_on_a_stack(t_union->or_null) && t_union->is_primitive_nullable();
-    }
-    return false;
+    return type->try_as<TypeDataMapKV>() || type->try_as<TypeDataArray>() || type->try_as<TypeDataShapedTuple>();
   }
 
   static TypePtr visit_type_deeply(TypePtr type) {
@@ -715,7 +685,7 @@ class InfiniteStructSizeDetector {
   };
 
   static void check_struct_for_infinite_size(StructPtr struct_ref) {
-    static thread_local std::vector<StructPtr> called_stack;
+    static std::vector<StructPtr> called_stack;
 
     bool contains = std::find(called_stack.begin(), called_stack.end(), struct_ref) != called_stack.end();
     if (contains) {
@@ -738,17 +708,14 @@ public:
 };
 
 void pipeline_resolve_types_and_aliases() {
-  visited_structs.clear();
-  visited_aliases.clear();
-
   ResolveTypesInsideFunctionVisitor visitor;
 
-  for (SrcFilePtr file : G.all_src_files) {
+  for (const SrcFile* file : G.all_src_files) {
     for (AnyV v : file->ast->as<ast_tolk_file>()->get_toplevel_declarations()) {
-      if (auto v_fun = v->try_as<ast_function_declaration>()) {
-        // v_fun->fun_ref may be nullptr if it's `get fun` implicitly imported and ignored because of `contract`
-        if (v_fun->fun_ref && visitor.should_visit_function(v_fun->fun_ref)) {
-          visitor.start_visiting_function(v_fun->fun_ref, v_fun);
+      if (auto v_func = v->try_as<ast_function_declaration>(); v_func && !v_func->is_builtin_function()) {
+        tolk_assert(v_func->fun_ref);
+        if (visitor.should_visit_function(v_func->fun_ref)) {
+          visitor.start_visiting_function(v_func->fun_ref, v_func);
         }
 
       } else if (auto v_global = v->try_as<ast_global_var_declaration>()) {
@@ -773,15 +740,13 @@ void pipeline_resolve_types_and_aliases() {
 
       } else if (auto v_enum = v->try_as<ast_enum_declaration>()) {
         visitor.start_visiting_enum_members(v_enum->enum_ref);
-
-      } else if (v->try_as<ast_contract_directive>()) {
-        tolk_assert(file->has_contract_directive());
-        visitor.start_visiting_contract_directive(file);
       }
     }
   }
 
   InfiniteStructSizeDetector::detect_and_fire_if_any_struct_is_infinite();
+  visited_structs.clear();
+  visited_aliases.clear();
 
   patch_builtins_after_stdlib_loaded();
 }

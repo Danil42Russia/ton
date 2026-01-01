@@ -134,7 +134,7 @@ fun test101() {
     __expect_type((1, [1]), "(int, array<int>)");
 
     __expect_type((rand ? [1,2] : [3, null]) as array<int?>, "array<int?>");
-    __expect_type(rand ? [""] : [] as array<string>, "array<string>");
+    __expect_type(rand ? [""] : [] as array<slice>, "array<slice>");
     __expect_type(rand ? [] : [""] as tuple, "array<unknown>");
 
     __expect_type(array<int> [], "array<int>");
@@ -143,7 +143,7 @@ fun test101() {
     __expect_type(array<Point> [{}, {y: 30}], "array<Point>");
 
     __expect_type((rand ? array<int?> [1,2] : array<int?> [3, null]), "array<int?>");
-    __expect_type(rand ? [""] : array<string> [], "array<string>");
+    __expect_type(rand ? [""] : array<slice> [], "array<slice>");
     __expect_type(rand ? [] : tuple [""], "array<unknown>");
 
     t1.push(123);
@@ -168,6 +168,8 @@ fun test102() {
             (1, 2) as unknown,
             (1, 2) as (int, int)? as unknown,
         ],
+        5 is unknown,
+        (5 as int?) !is unknown,
     )
 }
 
@@ -783,7 +785,7 @@ fun main() {
 
 /**
 @testcase | 101 |    | 123 1 456 2 
-@testcase | 102 |    | [ 10 20 ] [ 10 20 129 ] 2 [ 5 1 ] 1 5 [ (null) 1 [] [ 1 ] [ 1 2 ] [ 1 2 130 ] ]
+@testcase | 102 |    | [ 10 20 ] [ 10 20 129 ] 2 [ 5 1 ] 1 5 [ (null) 1 [] [ 1 ] [ 1 2 ] [ 1 2 130 ] ] 0 -1
 @testcase | 103 |    | 1 [] [] 10 20 10 20 129 10 20 [ 10 20 ] 3
 @testcase | 104 |    | (null) 4
 @testcase | 105 |    | 100 50 100 20 100
