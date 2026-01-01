@@ -105,7 +105,7 @@ fun test_assign_with_inner(x: int) {
 @method_id(22)
 fun test_assign_with_mutate(x: int) {
     var cp = x;
-    var (result, _) = ((x, mul2(mutate x, x + 5), x.`~inc`(mul2(mutate cp!, x)), x), 0);
+    var (result, _) = ((x, mul2(mutate x, x + 5), x.`~inc`(mul2(mutate cp, x)), x), 0);
     return (result, cp);
 }
 
@@ -128,7 +128,7 @@ struct Point1D {
 
 @method_id(25)
 fun test_with_single_slot_struct(x: Point1D) {
-    var result = (x, x.c += 10, [x, x.c += 20, eq(x.c -= 50), x.c] as array<unknown>, eq2((x.c, x.c *= eq(x.c / 2))));
+    var result = (x, x.c += 10, [x, x.c += 20, eq(x.c -= 50), x.c], eq2((x.c, x.c *= eq(x.c / 2))));
     return result;
 }
 

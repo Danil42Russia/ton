@@ -193,20 +193,21 @@ fun test111() {
 @method_id(112)
 fun test112() {
     var x: (int, int)? = (10, 20);
-    incrementTensorComponents(mutate x!);
-    x!.incrementTensorComponents();
+    __expect_type(x, "(int, int)");
+    incrementTensorComponents(mutate x);
+    x.incrementTensorComponents();
     return x;
 }
 
 @method_id(113)
 fun test113() {
-    var t = [1, null] as [int8, null];      // t.1 is always null
+    var t = [1, null];      // t.1 is always null
     return isTensorNull(t.1);
 }
 
 @method_id(114)
 fun test114(): ((slice, (cell, [int, slice, tuple]))?, slice?, (int?, bool?)?) {
-    var t = [[null]] as [[null]];
+    var t = [[null]];
     return (t.0.0, t.0.0, t.0.0);
 }
 
@@ -215,8 +216,9 @@ fun test115() {
     var tt = getNullableTensor(null);
     assignFirstComponentNullable(mutate tt, 5);
     var t0 = getNullableTensor(1);
+    var t0n = t0!;
     return (
-        t0!.incrementTensorComponents(),
+        t0n.incrementTensorComponents(),
         sumOfNullableTensorComponents(getNullableTensor(1).incrementNullableTensorComponents().incrementNullableTensorComponents()),
         getNullableTensor(null).incrementNullableTensorComponents(),
         tt,
@@ -283,7 +285,7 @@ fun test122(setNull: bool) {
     if (setNull) {
         assignNullTo(mutate t!.1);
     } else {
-        var rhs = [3, 4] as [int, int];
+        var rhs = [3, 4];
         t!!.1 = rhs;
     }
     return t;
@@ -567,7 +569,7 @@ fun main(){}
   test113() PROC:<{
     1 PUSHINT	//  '2=1
     PUSHNULL	//  '2=1 '3
-    2 TUPLE	//  t
+    PAIR	//  t
     1 INDEX	//  '5
     PUSHNULL	//  '5 '6
     0 PUSHINT	//  '5 '6 '7=0

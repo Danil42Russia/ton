@@ -108,7 +108,7 @@ fun slice.load_decimal_symbol(mutate self): int {
 
 @method_id(104)
 fun testSlices2() {
-    var cs = "123".beginParse();
+    var cs = "123";
     return (cs.load_decimal_symbol(), cs.load_decimal_symbol(), cs.load_decimal_symbol());
 }
 
@@ -388,7 +388,11 @@ fun setFirstOfTensor(mutate x: (int, int)) {
 @method_id(120)
 fun testMutateNotNullGlobal(setNull: bool) {
     g120 = { t: setNull ? null : (10, 20) };
-    setFirstOfTensor(mutate g120.t!);
+    if (g120.t != null) {
+        var tmp = g120.t!;
+        setFirstOfTensor(mutate tmp);       // can't `mutate g120.t!` (invalid lvalue), use a tmp var
+        g120.t = tmp;
+    }
     return g120
 }
 
@@ -438,6 +442,12 @@ fun Box123.id(self): self { return self }
 fun Box123.inc(mutate self): self { self.v += 1; return self; }
 fun Box123.addMut(mutate self, mutate x: int) { self.v += x; }
 
+fun Box123.doubleMutWithArgOrder(mutate self, mutate x: int): void asm (x self)
+    "DROP"
+    "DROP"
+    "111 PUSHINT"   // new self.v
+    "222 PUSHINT"   // new x
+
 @method_id(123)
 fun test123() {
     var a = Box123{v: 100};
@@ -467,9 +477,7 @@ fun test124() {
     Box124{ v: a }.v = 500;
     Box124{ v: a }.v.incrementInPlace(10);
     Box124{ v: a }.id().v = 500;
-    Box124{ v: a }.id().v.incrementInPlace(10);
     b.v.incrementInPlace(1);
-    b.id().v.incrementInPlace(1);
     return (a, b);
 }
 
@@ -512,6 +520,19 @@ fun test127(k: int) {
     return (g127.v, t.v);
 }
 
+@method_id(128)
+fun test128() {
+    var a1: Box123 = { v: 1 };
+    var a2: Box123 = { v: 1 };
+    var b1: Box123 = { v: 2 };
+    var b2: Box123 = { v: 2 };
+
+    a1.doubleMutWithArgOrder(mutate b1.v);
+    a2.doubleMutWithArgOrder(mutate b2.id().v);
+    return (a1, a2, b1, b2);
+}
+
+
 fun main(){
     // mark used to codegen them
     load_next;
@@ -537,14 +558,15 @@ fun main(){
 @testcase | 118 |    | [ 12 5 ]
 @testcase | 119 |    | [ 8 ]
 @testcase | 120 | 0  | 1 20 typeid-1
-@testcase | 120 | -1 | 1 (null) 0
+@testcase | 120 | -1 | (null) (null) 0
 @testcase | 121 |    | 709 9
 @testcase | 122 |    | 115 12 3
 @testcase | 123 |    | 112 11
-@testcase | 124 |    | 100 103
+@testcase | 124 |    | 100 102
 @testcase | 125 |    | 1 30
 @testcase | 126 | 7  | 8 10
 @testcase | 127 | 7  | 9 9
+@testcase | 128 |    | 111 111 222 2
 
 @fif_codegen
 """
@@ -592,7 +614,7 @@ fun main(){
 
 @fif_codegen
 """
-  testReceiverAndNot() PROC:<{  // 
+  testReceiverAndNot() PROC:<{  //
     30 PUSHINT                  //  '6=30
     40 PUSHINT                  //  obj.f1=30 obj.f2=40
     OVER

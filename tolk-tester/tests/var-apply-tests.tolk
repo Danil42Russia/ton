@@ -127,8 +127,8 @@ fun testVarApply2() {
     return sizer(t);
 }
 
-fun array<X>.getTupleLastGetter(): (tuple) -> X {
-    return array<X>.last;
+fun getTupleLastGetter<X>(): (tuple) -> X {
+    return X.last<X>;
 }
 
 @method_id(106)
@@ -136,16 +136,16 @@ fun testVarApply3() {
     var t = createEmptyTuple();
     t.push(1);
     t.push([2]);
-    var getElemAt = t.get;
-    var getTupleFirstInt = createEmptyTuple().first;
-    var getTupleLastTuple = tuple.getTupleLastGetter();
-    return (getElemAt(t, 0), getTupleFirstInt(t), getTupleLastTuple(t), tuple.getTupleLastGetter()(t));
+    var getIntAt = t.get<int>;
+    var getTupleFirstInt = createEmptyTuple().first<MInt>;
+    var getTupleLastTuple = getTupleLastGetter<tuple>();
+    return (getIntAt(t, 0), getTupleFirstInt(t), getTupleLastTuple(t), getTupleLastGetter<tuple>()(t));
 }
 
 @method_id(107)
 fun testIndexedAccessApply() {
     var functions1 = (beginCell, endCell);
-    var functions2 = [beginParse] as [cell -> slice];
+    var functions2 = [beginParse];
     var b = functions1.0().storeInt(1, 16);
     b.storeInt(1, 16);
     return functions2.0(functions1.1(b)).loadInt(32);
@@ -160,7 +160,7 @@ fun testCallingNotNull() {
     var creator: (() -> builder?)? = myBeginCell;
     var end2: [int, (MBuilder -> cell)?] = [0, endCell];
     var builderN = (creator!()!);
-    var c: cell = end2.1!(builderN!.storeInt(getNullable4()!, 32));
+    var c: cell = end2.1!(builderN.storeInt(getNullable4()!, 32));
     return c.beginParse().loadInt(32);
 }
 
@@ -172,7 +172,7 @@ fun sumOfTensorIfNotNull(t: (int, int)?) {
 @method_id(109)
 fun testTypeTransitionOfVarCall() {
     var summer = sumOfTensorIfNotNull;
-    var hh1 = [1, null] as [int, null];
+    var hh1 = [1, null];
     var tt1 = (3, 4);
     return (summer(null), summer((1,2)), summer(hh1.1), summer(tt1));
 }
@@ -334,7 +334,7 @@ fun getTupleCreator() { return tupleCreator }
 @method_id(120)
 fun testNoInlineSaving() {
     var creator = getTupleCreator();
-    __expect_type(creator, "() -> array<unknown>");
+    __expect_type(creator, "() -> tuple");
     return creator();
 }
 
