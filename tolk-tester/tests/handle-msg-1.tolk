@@ -8,10 +8,6 @@ fun readN(n: int, mutate s: slice): int {
     return s.loadUint(n);
 }
 
-fun readN(n: int, mutate s: slice): int {
-    return s.loadUint(n);
-}
-
 fun onInternalMessage(in: InMessage) {
     __expect_type(in.body, "slice");
     __expect_type(in.senderAddress, "address");

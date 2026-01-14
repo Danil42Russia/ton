@@ -177,6 +177,9 @@ static StructPtr register_struct(V<ast_struct_declaration> v, StructPtr base_str
   if (fields.size() >= 64) {
     err("too big struct (64 or more fields)").fire(v->get_identifier());
   }
+  if (fields.size() >= 64) {
+    err("too big struct (64 or more fields)").fire(v->get_identifier());
+  }
 
   PackOpcode opcode(0, 0);
   if (v->has_opcode()) {
