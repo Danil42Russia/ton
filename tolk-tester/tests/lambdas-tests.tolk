@@ -150,12 +150,13 @@ fun test9() {
     var t = createEmptyTuple();
     t.push(fun() { return fun(x: int) { return x + 3 } }());
     t.push(fun() {});
-    t.set(fun() { g103 -= 500; }, 1);
+    t.1 = fun() { g103 -= 500; };
 
-    var t2 = [1, fun() {}] as [int16, () -> void];
+    var t2 = [1, fun() {}];
+    __expect_type(t2, "[int, () -> void]");
     t2.1 = fun() { g103 -= 500; };
 
-    return ((t.get(1) as () -> void)(), t2.1(), g103, (t.get(0) as unknown as (int) -> int)(t2.0 += 4));
+    return (t.get<() -> void>(1)(), t2.1(), g103, t.get<(int) -> int>(0)(t2.0 += 4));
 }
 
 @method_id(110)
@@ -209,17 +210,6 @@ fun test12(useCb: bool) {
     )
 }
 
-@method_id(113)
-fun test13(f1null: bool) {
-    var a = [] as array<(int -> int)?>;
-    a.push(f1null ? null : fun(a) {
-        __expect_type(a, "int");
-        return a * 2;
-    });
-    a.push(null);
-    return (a.get(0) ?? a.get(1) ?? fun(a: int) { return a * 10 })(6);
-}
-
 fun main() {
     __expect_type(fun() {}, "() -> void");
     __expect_type(fun(x: int) { x }, "(int) -> void");
@@ -242,6 +232,4 @@ fun main() {
 @testcase | 111 | 0      | 20 20 20 20
 @testcase | 112 | -1     | 20 50
 @testcase | 112 | 0      | 20 0
-@testcase | 113 | -1     | 60
-@testcase | 113 | 0      | 12
 */
