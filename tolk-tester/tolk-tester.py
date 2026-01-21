@@ -275,11 +275,6 @@ class TolkTestFile:
 
         while self.line_idx < len(lines):
             line = lines[self.line_idx]
-            # support both "@tag" and "// @tag" syntax
-            if line.startswith("// @"):
-                line = line[3:]
-                lines[self.line_idx] = line
-
             if line.startswith("@testcase"):
                 s = [x.strip() for x in line.split("|")]
                 if len(s) != 4:
@@ -287,8 +282,6 @@ class TolkTestFile:
                 self.input_output.append(TolkTestCaseInputOutput(s[1], s[2], s[3]))
             elif line.startswith("@compilation_should_fail"):
                 self.compilation_should_fail = True
-            elif line.startswith("@stderr_avoid"):
-                self.stderr_includes.append(TolkTestCaseStderr(self.parse_string_value(lines), True))
             elif line.startswith("@stderr"):
                 self.stderr_includes.append(TolkTestCaseStderr(self.parse_string_value(lines), False))
             elif line.startswith("@fif_codegen_avoid"):
@@ -302,7 +295,7 @@ class TolkTestFile:
             elif line.startswith("@experimental_options"):
                 self.more_cmd_line_options += ["-x", line[22:]]
             elif line.startswith("@path_mapping"):
-                self.more_cmd_line_options += ["--path-mapping", line[14:].replace('{DIR}', os.path.dirname(self.tolk_filename))]
+                self.more_cmd_line_options += ["-p", line[14:].replace('{DIR}', os.path.dirname(self.tolk_filename))]
             self.line_idx = self.line_idx + 1
 
         if len(self.input_output) == 0 and not self.compilation_should_fail:
@@ -343,7 +336,7 @@ class TolkTestFile:
     def run_and_check(self):
         cmd_args = [TOLK_EXECUTABLE, "-o", self.get_compiled_fif_filename()] + self.more_cmd_line_options
         if not self.enable_tolk_lines_comments:
-            cmd_args = cmd_args + ["--no-line-comments"]
+            cmd_args = cmd_args + ["-L"]
         res = subprocess.run(cmd_args + [self.tolk_filename], capture_output=True, timeout=10)
         exit_code = res.returncode
         stderr = str(res.stderr, "utf-8")
