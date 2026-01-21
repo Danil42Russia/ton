@@ -25,44 +25,22 @@
 */
 #include "pipeline.h"
 #include "compiler-state.h"
-#include "compiler-settings.h"
 #include "compilation-errors.h"
+#include "lexer.h"
+#include "type-system.h"
 #include <sstream>
-#include <mutex>
 
 namespace tolk {
 
-// G_settings is filled by tolk-main or tolk-wasm before calling tolk_proceed()
-thread_local CompilerSettings G_settings;
-// G is the per-compilation mutable state
-thread_local CompilerState G;
-
-// prototypes of functions initializing/resetting global state and pointers
 void define_builtins();
-void type_system_init();
-void lexer_init();
-void clear_computed_constants_cache();
-
 
 TolkCompilationResult tolk_proceed(const std::string &entrypoint_filename) {
-  // one-time global initialization (thread-safe, shared across all threads):
-  // type system singletons and lexer trie are immutable after creation
-  static std::once_flag init_flag;
-  std::call_once(init_flag, [] {
-    type_system_init();
-    lexer_init();
-  });
+  type_system_init();
+  define_builtins();
+  lexer_init();
 
-  // reset per-compilation mutable state to allow successive compilation within each thread
-  G = CompilerState{};
-  clear_computed_constants_cache();
-  define_builtins();    // add built-in functions into G.symtable
-
-  // enable error collecting for check stages (multiple errors can be reported):
-  // - if used err("...").fire() — execution is stopped immediately (it's `throw`)
-  // - if used err("...").collect() — added to a collector and reported before codegen to IR
-  ErrorCollector error_collector;
-  G.error_collector = &error_collector;
+  // on any error, an exception is thrown, and the message is printed out below
+  // (currently, only a single error can be printed)
   try {
     pipeline_discover_and_parse_sources("@stdlib/common.tolk", entrypoint_filename);
 
@@ -81,69 +59,19 @@ TolkCompilationResult tolk_proceed(const std::string &entrypoint_filename) {
     pipeline_optimize_boolean_expressions();
     pipeline_detect_inline_in_place();
     pipeline_check_serialized_fields();
-
-    // return errors, if any
-    if (!error_collector.empty()) {
-      return TolkCompilationResult{
-        .errors = error_collector.flush(),
-        .fatal_msg = "",
-        .fift_code = "",
-        .abi_json = "",
-        .sm_json = "",
-      };
-    }
-    // output warnings to console, if any collected
-    if (!G_settings.show_errors_as_json) {
-      for (const ThrownParseError& err : error_collector.flush()) {
-        if (err.is_warning) {
-          err.output_to_console(std::cerr);
-        }
-      }
-    }
-    G.error_collector = nullptr;
-
-    // the following pipes can't operate if any previous errors exist
     pipeline_lazy_load_insertions();
     pipeline_transform_onInternalMessage();
-
-    // for IDE in background: all checks passed, skip codegen
-    if (G_settings.check_only_no_output) {
-      return TolkCompilationResult{
-        .errors = {},
-        .fatal_msg = "",
-        .fift_code = "",
-        .abi_json = "",
-        .sm_json = "",
-      };
-    }
-
     pipeline_convert_ast_to_legacy_Expr_Op();
 
     pipeline_find_unused_symbols();
 
     std::ostringstream os_fif;
     pipeline_generate_fif_output(os_fif);
-    std::ostringstream os_abi;
-    pipeline_collect_abi_output(os_abi);
-    std::ostringstream os_sm;
-    pipeline_collect_source_maps_output(os_sm);
 
     return TolkCompilationResult{
       .errors = {},
       .fatal_msg = "",
       .fift_code = os_fif.str(),
-      .abi_json = os_abi.str(),
-      .sm_json = os_sm.str(),
-    };
-  } catch (const ThrownParseError& error) {
-    // append `err("...").fire()` to earlier `err("...").collect()`
-    error_collector.add(error);
-    return TolkCompilationResult{
-      .errors = error_collector.flush(),
-      .fatal_msg = "",
-      .fift_code = "",
-      .abi_json = "",
-      .sm_json = "",
     };
 
   } catch (const Fatal& fatal) {
@@ -151,8 +79,13 @@ TolkCompilationResult tolk_proceed(const std::string &entrypoint_filename) {
       .errors = {},
       .fatal_msg = fatal.message,
       .fift_code = "",
-      .abi_json = "",
-      .sm_json = "",
+    };
+
+  } catch (const ThrownParseError& error) {
+    return TolkCompilationResult{
+      .errors = {error},
+      .fatal_msg = "",
+      .fift_code = "",
     };
 
   } catch (const UnexpectedASTNodeKind& error) {
@@ -160,8 +93,6 @@ TolkCompilationResult tolk_proceed(const std::string &entrypoint_filename) {
       .errors = {},
       .fatal_msg = error.message,
       .fift_code = "",
-      .abi_json = "",
-      .sm_json = "",
     };
   }
 }
