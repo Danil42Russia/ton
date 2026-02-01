@@ -15,18 +15,12 @@
     along with TON Blockchain Library.  If not, see <http://www.gnu.org/licenses/>.
 */
 #include "tolk.h"
-#include "ast.h"    // todo included only to get origin->range, I don't like it
 #include "compilation-errors.h"
 #include "compiler-state.h"
 #include "type-system.h"
 #include "td/utils/misc.h"
 
 namespace tolk {
-
-// only "substantial" AsmOps have "origin" — AST node (with SrcRange) which generated it;
-// stack ops (auto-inserted by the compiler to align the stack) and debug marks don't have origin;
-// also, `}>ELSE<{` and similar don't have origin, it's not actually an asm instruction
-static constexpr AnyV NULL_ORIGIN = nullptr;
 
 static void sanitize_fift_name(std::string &name) {
   if (name.find(' ') != std::string::npos) {
@@ -40,18 +34,18 @@ static void sanitize_fift_name(std::string &name) {
  * 
  */
 
-StackLayoutVars Stack::vars() const {
-  StackLayoutVars res;
+StackLayout Stack::vars() const {
+  StackLayout res;
   res.reserve(s.size());
-  for (StackItemInfo x : s) {
-    res.push_back(x.var_idx);
+  for (auto x : s) {
+    res.push_back(x.first);
   }
   return res;
 }
 
-int Stack::find(var_idx_t var_idx, int from) const {
+int Stack::find(var_idx_t var, int from) const {
   for (int i = from; i < depth(); i++) {
-    if (get(i).var_idx == var_idx) {
+    if (at(i).first == var) {
       return i;
     }
   }
@@ -59,9 +53,9 @@ int Stack::find(var_idx_t var_idx, int from) const {
 }
 
 // finds var in [from .. to)
-int Stack::find(var_idx_t var_idx, int from, int to) const {
+int Stack::find(var_idx_t var, int from, int to) const {
   for (int i = from; i < depth() && i < to; i++) {
-    if (get(i).var_idx == var_idx) {
+    if (at(i).first == var) {
       return i;
     }
   }
@@ -79,191 +73,170 @@ int Stack::find_outside(var_idx_t var, int from, int to) const {
   }
 }
 
-int Stack::find_const(const_idx_t const_idx, int from) const {
+int Stack::find_const(const_idx_t cst, int from) const {
   for (int i = from; i < depth(); i++) {
-    if (get(i).const_idx == const_idx) {
+    if (at(i).second == cst) {
       return i;
     }
   }
   return -1;
 }
 
-const_idx_t Stack::register_const(td::RefInt256 new_const) {
-  tolk_assert(!new_const.is_null());
-  const_idx_t const_idx = 0;
-  for (; const_idx < static_cast<int>(unique_constants.size()); ++const_idx) {
-    if (!td::cmp(new_const, unique_constants[const_idx])) {
-      return const_idx;
+void Stack::forget_const() {
+  for (auto& vc : s) {
+    if (vc.second != not_const) {
+      vc.second = not_const;
     }
   }
-  unique_constants.push_back(std::move(new_const));
-  return const_idx;
 }
 
-void Stack::forget_const() {
-  for (StackItemInfo& vc : s) {
-    vc.const_idx = -1;
-  }
-}
-
-void Stack::issue_pop(int i) {
+void Stack::issue_pop(AnyV origin, int i) {
   validate(i);
   if (output_enabled()) {
-    o << AsmOp::Pop(NULL_ORIGIN, i);
+    o << AsmOp::Pop(origin, i);
   }
   at(i) = get(0);
   s.pop_back();
-  save_stack_comment();
+  modified();
+  opt_show();
 }
 
-void Stack::issue_push(int i) {
+void Stack::issue_push(AnyV origin, int i) {
   validate(i);
   if (output_enabled()) {
-    o << AsmOp::Push(NULL_ORIGIN, i);
+    o << AsmOp::Push(origin, i);
   }
   s.push_back(get(i));
-  save_stack_comment();
+  modified();
+  opt_show();
 }
 
-void Stack::issue_xchg(int i, int j) {
+void Stack::issue_xchg(AnyV origin, int i, int j) {
   validate(i);
   validate(j);
   if (i != j && get(i) != get(j)) {
     if (output_enabled()) {
-      o << AsmOp::Xchg(NULL_ORIGIN, i, j);
+      o << AsmOp::Xchg(origin, i, j);
     }
     std::swap(at(i), at(j));
-    save_stack_comment();
+    modified();
+    opt_show();
   }
 }
 
-void Stack::drop_vars_except(const VarDescrList& var_info) {
-  bool changed = false;
+int Stack::drop_vars_except(AnyV origin, const VarDescrList& var_info, int excl_var) {
+  int dropped = 0, changes;
   do {
-    changed = false;
+    changes = 0;
     int n = depth();
     for (int i = 0; i < n; i++) {
-      var_idx_t var_idx = get(i).var_idx;
-      if (!var_info[var_idx] || var_info[var_idx]->is_unused() || find(var_idx, 0, i - 1) >= 0) {
+      var_idx_t idx = at(i).first;
+      if (((!var_info[idx] || var_info[idx]->is_unused()) && idx != excl_var) || find(idx, 0, i - 1) >= 0) {
         // unneeded
-        issue_pop(i);
-        changed = true;
+        issue_pop(origin, i);
+        changes = 1;
         break;
       }
     }
-  } while (changed);
+    dropped += changes;
+  } while (changes);
+  return dropped;
 }
 
-void Stack::save_stack_comment() const {
-  if (!output_enabled() || (mode & Stack::_InsideLet)) {
-    return;
+void Stack::show() {
+  std::ostringstream os;
+  for (auto i : s) {
+    os << ' ';
+    o.show_var_ext(os, i);
   }
+  o << AsmOp::Comment(nullptr, os.str());
+  mode |= _Shown;
+}
 
-  std::vector<DebugMarkCurrentStack::StackSlot> slots;
-  slots.reserve(s.size());
-  for (StackItemInfo ith : s) {
-    tolk_assert(ith.var_idx >= 0);
-    slots.emplace_back(DebugMarkCurrentStack::StackSlot{
-      .ir_var = &named_vars[ith.var_idx],
-      .int_val = ith.const_idx == -1 ? td::RefInt256{} : unique_constants[ith.const_idx],
-    });
-  }
-
-  for (auto prev = o.list_.rbegin(); prev != o.list_.rend() && prev->is_debug_mark(); ++prev) {
-    if (const auto* prev_info = std::get_if<DebugMarkCurrentStack>(&prev->debug_mark)) {
-      tolk_assert(prev_info->stack_slots.size() == slots.size());
-      bool equal = true;
-      for (int i = static_cast<int>(slots.size()) - 1; i >= 0 && equal; --i) {
-        equal &= prev_info->stack_slots[i].ir_var == slots[i].ir_var;
-      }
-      if (equal) {
-        return;
-      }
-      break;
+void Stack::forget_var(var_idx_t idx) {
+  for (auto& x : s) {
+    if (x.first == idx) {
+      x = std::make_pair(_Garbage, not_const);
+      modified();
     }
   }
-
-  o << AsmOp::DebugMark(DebugMarkCurrentStack{
-    .stack_slots = std::move(slots)
-  });
 }
 
-void Stack::push_new_var(var_idx_t var_idx) {
-  for (const StackItemInfo& x : s) {
-    tolk_assert(x.var_idx != var_idx);
-  }
-  s.emplace_back(var_idx, -1);
+void Stack::push_new_var(var_idx_t idx) {
+  forget_var(idx);
+  s.emplace_back(idx, not_const);
+  modified();
 }
 
-void Stack::push_new_const(var_idx_t var_idx, const_idx_t const_idx) {
-  for (const StackItemInfo& x : s) {
-    tolk_assert(x.var_idx != var_idx);
-  }
-  s.emplace_back(var_idx, const_idx);
+void Stack::push_new_const(var_idx_t idx, const_idx_t cidx) {
+  forget_var(idx);
+  s.emplace_back(idx, cidx);
+  modified();
 }
 
 void Stack::assign_var(var_idx_t new_idx, var_idx_t old_idx) {
   int i = find(old_idx);
   tolk_assert(i >= 0 && "variable not found in stack");
   if (new_idx != old_idx) {
-    at(i).var_idx = new_idx;
+    at(i).first = new_idx;
+    modified();
   }
 }
 
-void Stack::do_copy_var(var_idx_t new_idx, var_idx_t old_idx) {
+void Stack::do_copy_var(AnyV origin, var_idx_t new_idx, var_idx_t old_idx) {
   int i = find(old_idx);
   tolk_assert(i >= 0 && "variable not found in stack");
   if (find(old_idx, i + 1) < 0) {
-    issue_push(i);
-    tolk_assert(get(0).var_idx == old_idx);
+    issue_push(origin, i);
+    tolk_assert(at(0).first == old_idx);
   }
   assign_var(new_idx, old_idx);
 }
 
-void Stack::enforce_state(const StackLayoutVars& req_stack) {
+void Stack::enforce_state(AnyV origin, const StackLayout& req_stack) {
   int k = (int)req_stack.size();
   for (int i = 0; i < k; i++) {
     var_idx_t x = req_stack[i];
-    if (i < depth() && s[i].var_idx == x) {
+    if (i < depth() && s[i].first == x) {
       continue;
     }
-    while (depth() > 0 && std::find(req_stack.cbegin(), req_stack.cend(), get(0).var_idx) == req_stack.cend()) {
+    while (depth() > 0 && std::find(req_stack.cbegin(), req_stack.cend(), get(0).first) == req_stack.cend()) {
       // current TOS entry is unused in req_stack, drop it
-      issue_pop(0);
+      issue_pop(origin, 0);
     }
     int j = find(x);
     if (j >= depth() - i) {
-      issue_push(j);
+      issue_push(origin, j);
       j = 0;
     }
-    issue_xchg(j, depth() - i - 1);
-    tolk_assert(s[i].var_idx == x);
+    issue_xchg(origin, j, depth() - i - 1);
+    tolk_assert(s[i].first == x);
   }
   while (depth() > k) {
-    issue_pop(0);
+    issue_pop(origin, 0);
   }
   tolk_assert(depth() == k);
   for (int i = 0; i < k; i++) {
-    tolk_assert(s[i].var_idx == req_stack[i]);
+    tolk_assert(s[i].first == req_stack[i]);
   }
 }
 
 void Stack::merge_const(const Stack& req_stack) {
   tolk_assert(s.size() == req_stack.s.size());
   for (std::size_t i = 0; i < s.size(); i++) {
-    tolk_assert(s[i].var_idx == req_stack.s[i].var_idx);
-    if (s[i].const_idx != req_stack.s[i].const_idx) {
-      s[i].const_idx = -1;
+    tolk_assert(s[i].first == req_stack.s[i].first);
+    if (s[i].second != req_stack.s[i].second) {
+      s[i].second = not_const;
     }
   }
 }
 
-void Stack::merge_state(const Stack& req_stack) {
-  enforce_state(req_stack.vars());
+void Stack::merge_state(AnyV origin, const Stack& req_stack) {
+  enforce_state(origin, req_stack.vars());
   merge_const(req_stack);
 }
 
-void Stack::rearrange_top(const StackLayoutVars& top, std::vector<bool> last) {
+void Stack::rearrange_top(AnyV origin, const StackLayout& top, std::vector<bool> last) {
   while (last.size() < top.size()) {
     last.push_back(false);
   }
@@ -288,119 +261,72 @@ void Stack::rearrange_top(const StackLayoutVars& top, std::vector<bool> last) {
     int j = find_outside(x, ss, ss + i);
     if (last[i]) {
       // rearrange x to be at s(ss-1)
-      issue_xchg(--ss, j);
-      tolk_assert(get(ss).var_idx == x);
+      issue_xchg(origin, --ss, j);
+      tolk_assert(get(ss).first == x);
     } else {
       // create a new copy of x
-      issue_push(j);
-      issue_xchg(0, ss);
-      tolk_assert(get(ss).var_idx == x);
+      issue_push(origin, j);
+      issue_xchg(origin, 0, ss);
+      tolk_assert(get(ss).first == x);
     }
   }
   tolk_assert(!ss);
 }
 
-void Stack::rearrange_top(var_idx_t top_var_idx, bool last) {
-  int i = find(top_var_idx);
+void Stack::rearrange_top(AnyV origin, var_idx_t top, bool last) {
+  int i = find(top);
   if (last) {
-    issue_xchg(0, i);
+    issue_xchg(origin, 0, i);
   } else {
-    issue_push(i);
+    issue_push(origin, i);
   }
-  tolk_assert(get(0).var_idx == top_var_idx);
+  tolk_assert(get(0).first == top);
 }
 
-void Stack::apply_wrappers_if_retalt(AnyV origin, int callxargs_count) {
-  int pos0 = o.list_[0].is_debug_mark() ? 1 : 0;
-  if (o.retalt_inserted_) {
-    o.insert(pos0, NULL_ORIGIN, "SAMEALTSAVE");
-    o.insert(pos0, NULL_ORIGIN, "c2 SAVE");
-  }
-  if (callxargs_count != -1 || ((mode & _InlineFunc) && o.retalt_)) {
-    o.insert(pos0, origin, "CONT:<{");
-    o << AsmOp::Custom(NULL_ORIGIN, "}>");
-    if (callxargs_count != -1) {
-      if (callxargs_count <= 15) {
-        o << AsmOp::Custom(origin, PSTRING() << callxargs_count << " -1 CALLXARGS");
-      } else {
-        tolk_assert(callxargs_count <= 254);
-        o << AsmOp::Custom(origin, PSTRING() << callxargs_count << " PUSHINT -1 PUSHINT CALLXVARARGS");
-      }
-    } else {
-      o << AsmOp::Custom(origin, "EXECUTE");
-    }
-  }
-}
-
-
-// Generates Fift assembly for a single op, using `stack` to track the TVM stack state.
-// Looks ahead at the next op for optimization decisions (e.g. skip unused values).
-// Returns true if execution continues to the next op, false if control flow diverges (return, infinite loop).
-bool Op::generate_code_step(Stack& stack, const OpList& parent_ops, size_t self_idx) {
-  if (cl != Op::_Import) {
-    stack.save_stack_comment();
-  }
-  // the last op is always a terminal _Nop, no code to generate, no next_op
-  if (self_idx + 1 >= parent_ops.size()) {
-    return false;
-  }
-  const Op& next_op = *parent_ops[self_idx + 1];
-  bool next_is_terminal_nop = self_idx + 2 >= parent_ops.size() && next_op.cl == Op::_Nop;
+bool Op::generate_code_step(Stack& stack) {
+  stack.opt_show();
 
   // detect `throw 123` (actually _IntConst 123 + _Call __throw)
   // don't clear the stack, since dropping unused elements make no sense, an exception is thrown anyway
   bool will_now_immediate_throw = (cl == _Call && f_sym->is_builtin() && f_sym->name == "__throw")
-      || (cl == _IntConst && next_op.cl == _Call && next_op.f_sym->is_builtin() && next_op.f_sym->name == "__throw");
+      || (cl == _IntConst && next->cl == _Call && next->f_sym->is_builtin() && next->f_sym->name == "__throw");
   if (!will_now_immediate_throw) {
-    stack.drop_vars_except(var_info);
+    stack.drop_vars_except(origin, var_info);
+    stack.opt_show();
   }
 
+  bool inline_func = stack.mode & Stack::_InlineFunc;
   switch (cl) {
     case _Nop:
-      return true;
     case _Import:
-      stack.o << AsmOp::DebugMark(DebugMarkEnterFunction{
-        .fun_ref = f_sym,
-        .is_inlined = false,
-        .is_builtin = false,
-        .range = origin->range,
-        .ir_import = left,
-      });
-      return true;
-    case _DebugMark:
-      tolk_assert(false && "_DebugMark should be handled in generate_code_all");
       return true;
     case _Return: {
-      stack.enforce_state(left);
+      stack.enforce_state(origin, left);
       if (stack.o.retalt_ && (stack.mode & Stack::_NeedRetAlt)) {
         stack.o << AsmOp::Custom(origin, "RETALT");
         stack.o.retalt_inserted_ = true;
       }
-      stack.o << AsmOp::DebugMark( DebugMarkLeaveFunction{
-        .fun_ref = f_sym,
-        .ir_return = left,
-        // it's the location of `return` statement, or `}` for void functions
-        .range = f_sym->inferred_return_type == TypeDataVoid::create() ? SrcRange::span_at_end(f_sym->ast_root->range, 1) : origin->range,
-      });
+      stack.opt_show();
       return false;
     }
     case _IntConst: {
-      auto p = next_op.var_info[left[0]];
+      auto p = next->var_info[left[0]];
       if (!p || p->is_unused()) {
         return true;
       }
-      const_idx_t const_idx = stack.register_const(int_const);
-      int i = stack.find_const(const_idx);
+      auto cidx = stack.o.register_const(int_const);
+      int i = stack.find_const(cidx);
       if (i < 0) {
-        stack.o << AsmOp::IntConst(origin, int_const);
-        stack.push_new_const(left[0], const_idx);
+        stack.o << push_const(origin, int_const);
+        stack.push_new_const(left[0], cidx);
       } else {
-        stack.do_copy_var(left[0], stack.get(i).var_idx);
+        tolk_assert(stack.at(i).second == cidx);
+        stack.do_copy_var(origin, left[0], stack[i]);
       }
       return true;
     }
     case _SliceConst: {
-      auto p = next_op.var_info[left[0]];
+      auto p = next->var_info[left[0]];
       if (!p || p->is_unused()) {
         return true;
       }
@@ -409,7 +335,7 @@ bool Op::generate_code_step(Stack& stack, const OpList& parent_ops, size_t self_
       return true;
     }
     case _SnakeStringConst: {
-      auto p = next_op.var_info[left[0]];
+      auto p = next->var_info[left[0]];
       if (!p || p->is_unused()) {
         return true;
       }
@@ -443,7 +369,7 @@ bool Op::generate_code_step(Stack& stack, const OpList& parent_ops, size_t self_
       if (g_sym) {
         bool used = false;
         for (auto i : left) {
-          auto p = next_op.var_info[i];
+          auto p = next->var_info[i];
           if (p && !p->is_unused()) {
             used = true;
           }
@@ -461,11 +387,12 @@ bool Op::generate_code_step(Stack& stack, const OpList& parent_ops, size_t self_
         return true;
       } else {
         tolk_assert(left.size() == 1);
-        auto p = next_op.var_info[left[0]];
+        auto p = next->var_info[left[0]];
         if (!p || p->is_unused() || disabled()) {
           return true;
         }
         stack.o << AsmOp::Custom(origin, "CONT:<{");
+        stack.o.indent();
         if (f_sym->is_asm_function() || f_sym->is_builtin()) {
           std::vector<VarDescr> args0, res;
           int w_arg = 0;
@@ -480,21 +407,16 @@ bool Op::generate_code_step(Stack& stack, const OpList& parent_ops, size_t self_
           for (int i = 0; i < w_arg; i++) {
             args0.emplace_back(0);
           }
-          // we use NULL_ORIGIN to all asm ops inside a lambda `CONT<...>`, to prevent debugger jump there
           if (f_sym->is_asm_function()) {
-            std::get<FunctionBodyAsm*>(f_sym->body)->compile(stack.o, NULL_ORIGIN);  // compile res := f (args0)
+            std::get<FunctionBodyAsm*>(f_sym->body)->compile(stack.o, origin);  // compile res := f (args0)
           } else {
-            std::get<FunctionBodyBuiltinAsmOp*>(f_sym->body)->compile(stack.o, res, args0, NULL_ORIGIN);  // compile res := f (args0)
+            std::get<FunctionBodyBuiltinAsmOp*>(f_sym->body)->compile(stack.o, res, args0, origin);  // compile res := f (args0)
           }
         } else {
-          stack.o << AsmOp::Custom(NULL_ORIGIN, CodeBlob::fift_name(f_sym) + " CALLDICT", (int)right.size(), (int)left.size());
+          stack.o << AsmOp::Custom(origin, CodeBlob::fift_name(f_sym) + " CALLDICT", (int)right.size(), (int)left.size());
         }
-        stack.o << AsmOp::Custom(NULL_ORIGIN, "}>");
-        // intentionally insert NOP after passing a callback/lambda; it's for debugger:
-        // `CONT<...> NOP MARK_XXX`, to make marks offset not equal to CONT end offset;
-        // this works automatically for IF/ELSE/loops in Fift, because `IF<{...}>` is actually `CONT<...> IF`;
-        // but for "just a continuation" (a lambda) manual NOP is a reasonable trade-off to be replayed identically
-        stack.o << AsmOp::Custom(NULL_ORIGIN, "NOP", 0, 0);
+        stack.o.undent();
+        stack.o << AsmOp::Custom(nullptr, "}>");
         stack.push_new_var(left.at(0));
         return true;
       }
@@ -505,10 +427,9 @@ bool Op::generate_code_step(Stack& stack, const OpList& parent_ops, size_t self_
       active.reserve(left.size());
       for (std::size_t k = 0; k < left.size(); k++) {
         var_idx_t y = left[k];  // "y" = "x"
-        auto p = next_op.var_info[y];
+        auto p = next->var_info[y];
         active.push_back(p && !p->is_unused());
       }
-      stack.mode |= Stack::_InsideLet;    // don't print out stack comments while negative indices used (--i)
       for (std::size_t k = 0; k < left.size(); k++) {
         if (!active[k]) {
           continue;
@@ -527,7 +448,7 @@ bool Op::generate_code_step(Stack& stack, const OpList& parent_ops, size_t self_
         if (is_last) {
           stack.assign_var(--i, x);
         } else {
-          stack.do_copy_var(--i, x);
+          stack.do_copy_var(origin, --i, x);
         }
       }
       i = 0;
@@ -536,7 +457,6 @@ bool Op::generate_code_step(Stack& stack, const OpList& parent_ops, size_t self_
           stack.assign_var(left[k], --i);
         }
       }
-      stack.mode &= ~Stack::_InsideLet;
       return true;
     }
     case _Tuple:
@@ -548,7 +468,8 @@ bool Op::generate_code_step(Stack& stack, const OpList& parent_ops, size_t self_
       for (var_idx_t x : right) {
         last.push_back(var_info[x] && var_info[x]->is_last());
       }
-      stack.rearrange_top(right, std::move(last));
+      stack.rearrange_top(origin, right, std::move(last));
+      stack.opt_show();
       int k = (int)stack.depth() - (int)right.size();
       tolk_assert(k >= 0);
       if (cl == _Tuple) {
@@ -596,15 +517,16 @@ bool Op::generate_code_step(Stack& stack, const OpList& parent_ops, size_t self_
       for (var_idx_t x : right1) {
         last.push_back(var_info[x] && var_info[x]->is_last());
       }
-      stack.rearrange_top(right1, std::move(last));
+      stack.rearrange_top(origin, right1, std::move(last));
+      stack.opt_show();
       int k = (int)stack.depth() - (int)right1.size();
       tolk_assert(k >= 0);
       for (int i = 0; i < (int)right1.size(); i++) {
-        tolk_assert(stack.s[k + i].var_idx == right1[i]);
+        tolk_assert(stack.s[k + i].first == right1[i]);
       }
       auto exec_callxargs = [&](int args, int ret) {
         if (args <= 15 && ret <= 15) {
-          stack.o << AsmOp::Custom(origin, PSTRING() << args << ' ' << ret << " CALLXARGS", args + 1, ret);
+          stack.o << exec_arg2_op(origin, "CALLXARGS", args, ret, args + 1, ret);
         } else {
           tolk_assert(args <= 254 && ret <= 254);
           stack.o << AsmOp::Const(origin, PSTRING() << args << " PUSHINT");
@@ -641,6 +563,7 @@ bool Op::generate_code_step(Stack& stack, const OpList& parent_ops, size_t self_
           stack.o << AsmOp::Custom(origin, CodeBlob::fift_name(f_sym) + " CALLDICT", (int)right.size(), (int)left.size());
         }
       }
+      stack.modified();
       stack.s.resize(k);
       for (int i = 0; i < (int)left.size(); i++) {
         int j = ret_order ? ret_order->at(i) : i;
@@ -654,245 +577,296 @@ bool Op::generate_code_step(Stack& stack, const OpList& parent_ops, size_t self_
       for (var_idx_t x : right) {
         last.push_back(var_info[x] && var_info[x]->is_last());
       }
-      stack.rearrange_top(right, std::move(last));
+      stack.rearrange_top(origin, right, std::move(last));
+      stack.opt_show();
       int k = (int)stack.depth() - (int)right.size();
       tolk_assert(k >= 0);
       for (int i = 0; i < (int)right.size(); i++) {
-        tolk_assert(stack.s[k + i].var_idx == right[i]);
+        tolk_assert(stack.s[k + i].first == right[i]);
       }
-      stack.o << AsmOp::DebugMark(DebugMarkSetGlob{
-        .glob_ref = g_sym,
-        .ir_slots = right,
-      });
       if (right.size() > 1) {
         stack.o << AsmOp::Tuple(origin, (int)right.size());
       }
       if (!right.empty()) {
         stack.o << AsmOp::Custom(origin, CodeBlob::fift_name(g_sym) + " SETGLOB", 1, 0);
+        stack.modified();
       }
       stack.s.resize(k);
       return true;
     }
     case _If: {
-      if (block0.is_empty_block() && block1.is_empty_block()) {
+      if (block0->is_empty() && block1->is_empty()) {
         return true;
       }
-      if (!next_op.noreturn() && (block0.is_noreturn() != block1.is_noreturn())) {
+      if (!next->noreturn() && (block0->noreturn() != block1->noreturn())) {
         stack.o.retalt_ = true;
       }
       var_idx_t x = left[0];
-      stack.rearrange_top(x, var_info[x] && var_info[x]->is_last());
-      tolk_assert(stack.get(0).var_idx == x);
+      stack.rearrange_top(origin, x, var_info[x] && var_info[x]->is_last());
+      tolk_assert(stack[0] == x);
+      stack.opt_show();
       stack.s.pop_back();
-      if ((stack.mode & Stack::_InlineFunc) && (block0.is_noreturn() || block1.is_noreturn())) {
-        bool is0 = block0.is_noreturn();
-        OpList& blk_noreturn = is0 ? block0 : block1;
-        OpList& blk_other = is0 ? block1 : block0;
+      stack.modified();
+      if (inline_func && (block0->noreturn() || block1->noreturn())) {
+        bool is0 = block0->noreturn();
+        Op* block_noreturn = is0 ? block0.get() : block1.get();
+        Op* block_other = is0 ? block1.get() : block0.get();
         stack.mode &= ~Stack::_InlineFunc;
         stack.o << AsmOp::Custom(origin, is0 ? "IF:<{" : "IFNOT:<{");
+        stack.o.indent();
         Stack stack_copy{stack};
-        blk_noreturn.generate_code_all(stack_copy);
-        stack.o << AsmOp::Custom(NULL_ORIGIN, "}>ELSE<{");
-        stack.save_stack_comment();
-        blk_other.generate_code_all(stack);
-        if (!blk_other.is_noreturn()) {
-          parent_ops.generate_code_all(stack, self_idx + 1);
+        block_noreturn->generate_code_all(stack_copy);
+        stack.o.undent();
+        stack.o << AsmOp::Custom(nullptr, "}>ELSE<{");
+        stack.o.indent();
+        block_other->generate_code_all(stack);
+        if (!block_other->noreturn()) {
+          next->generate_code_all(stack);
         }
-        stack.o << AsmOp::Custom(NULL_ORIGIN, "}>");
+        stack.o.undent();
+        stack.o << AsmOp::Custom(nullptr, "}>");
         return false;
       }
-      if (block1.is_empty_block() || block0.is_empty_block()) {
-        bool is0 = block1.is_empty_block();
-        OpList& blk = is0 ? block0 : block1;
+      if (block1->is_empty() || block0->is_empty()) {
+        bool is0 = block1->is_empty();
+        Op* block = is0 ? block0.get() : block1.get();
         // if (left) block0; ...
         // if (!left) block1; ...
-        if (blk.is_noreturn()) {
+        if (block->noreturn()) {
           stack.o << AsmOp::Custom(origin, is0 ? "IFJMP:<{" : "IFNOTJMP:<{");
+          stack.o.indent();
           Stack stack_copy{stack};
           stack_copy.mode &= ~Stack::_InlineFunc;
-          stack_copy.mode |= next_op.noreturn() ? 0 : Stack::_NeedRetAlt;
-          blk.generate_code_all(stack_copy);
-          stack.o << AsmOp::Custom(NULL_ORIGIN, "}>");
+          stack_copy.mode |= next->noreturn() ? 0 : Stack::_NeedRetAlt;
+          block->generate_code_all(stack_copy);
+          stack.o.undent();
+          stack.o << AsmOp::Custom(nullptr, "}>");
           return true;
         }
         stack.o << AsmOp::Custom(origin, is0 ? "IF:<{" : "IFNOT:<{");
+        stack.o.indent();
         Stack stack_copy{stack}, stack_target{stack};
         stack_target.disable_output();
-        stack_target.drop_vars_except(next_op.var_info);
+        stack_target.drop_vars_except(origin, next->var_info);
         stack_copy.mode &= ~Stack::_InlineFunc;
-        blk.generate_code_all(stack_copy);
-        stack_copy.drop_vars_except(var_info);
-        if ((is0 && stack_copy.s == stack.s) || (!is0 && stack_copy.vars() == stack.vars())) {
-          stack.o << AsmOp::Custom(NULL_ORIGIN, "}>");
+        block->generate_code_all(stack_copy);
+        stack_copy.drop_vars_except(origin, var_info);
+        stack_copy.opt_show();
+        if ((is0 && stack_copy == stack) || (!is0 && stack_copy.vars() == stack.vars())) {
+          stack.o.undent();
+          stack.o << AsmOp::Custom(nullptr, "}>");
           if (!is0) {
             stack.merge_const(stack_copy);
           }
           return true;
         }
-        stack_copy.enforce_state(stack_target.vars());
+        // stack_copy.drop_vars_except(next->var_info);
+        stack_copy.enforce_state(origin, stack_target.vars());
+        stack_copy.opt_show();
         if (stack_copy.vars() == stack.vars()) {
-          stack.o << AsmOp::Custom(NULL_ORIGIN, "}>");
+          stack.o.undent();
+          stack.o << AsmOp::Custom(nullptr, "}>");
           stack.merge_const(stack_copy);
           return true;
         }
-        stack.o << AsmOp::Custom(NULL_ORIGIN, "}>ELSE<{");
-        stack.save_stack_comment();
-        stack.merge_state(stack_copy);
-        stack.o << AsmOp::Custom(NULL_ORIGIN, "}>");
+        stack.o.undent();
+        stack.o << AsmOp::Custom(nullptr, "}>ELSE<{");
+        stack.o.indent();
+        stack.merge_state(origin, stack_copy);
+        stack.opt_show();
+        stack.o.undent();
+        stack.o << AsmOp::Custom(nullptr, "}>");
         return true;
       }
-      if (block0.is_noreturn() || block1.is_noreturn()) {
-        bool is0 = block0.is_noreturn();
-        OpList& blk_noreturn = is0 ? block0 : block1;
-        OpList& blk_other = is0 ? block1 : block0;
+      if (block0->noreturn() || block1->noreturn()) {
+        bool is0 = block0->noreturn();
+        Op* block_noreturn = is0 ? block0.get() : block1.get();
+        Op* block_other = is0 ? block1.get() : block0.get();
         stack.o << AsmOp::Custom(origin, is0 ? "IFJMP:<{" : "IFNOTJMP:<{");
+        stack.o.indent();
         Stack stack_copy{stack};
         stack_copy.mode &= ~Stack::_InlineFunc;
-        stack_copy.mode |= (blk_other.is_noreturn() || next_op.noreturn()) ? 0 : Stack::_NeedRetAlt;
-        blk_noreturn.generate_code_all(stack_copy);
-        stack.o << AsmOp::Custom(NULL_ORIGIN, "}>");
-        blk_other.generate_code_all(stack);
-        return !blk_other.is_noreturn();
+        stack_copy.mode |= (block_other->noreturn() || next->noreturn()) ? 0 : Stack::_NeedRetAlt;
+        block_noreturn->generate_code_all(stack_copy);
+        stack.o.undent();
+        stack.o << AsmOp::Custom(nullptr, "}>");
+        block_other->generate_code_all(stack);
+        return !block_other->noreturn();
       }
       stack.o << AsmOp::Custom(origin, "IF:<{");
+      stack.o.indent();
       Stack stack_copy{stack};
       stack_copy.mode &= ~Stack::_InlineFunc;
-      block0.generate_code_all(stack_copy);
-      stack_copy.drop_vars_except(next_op.var_info);
-      stack.o << AsmOp::Custom(NULL_ORIGIN, "}>ELSE<{");
-      stack.save_stack_comment();
+      block0->generate_code_all(stack_copy);
+      stack_copy.drop_vars_except(origin, next->var_info);
+      stack_copy.opt_show();
+      stack.o.undent();
+      stack.o << AsmOp::Custom(nullptr, "}>ELSE<{");
+      stack.o.indent();
       stack.mode &= ~Stack::_InlineFunc;
-      block1.generate_code_all(stack);
-      stack.merge_state(stack_copy);
-      stack.o << AsmOp::Custom(NULL_ORIGIN, "}>");
+      block1->generate_code_all(stack);
+      stack.merge_state(origin, stack_copy);
+      stack.opt_show();
+      stack.o.undent();
+      stack.o << AsmOp::Custom(nullptr, "}>");
       return true;
     }
     case _Repeat: {
       var_idx_t x = left[0];
-      stack.rearrange_top(x, var_info[x] && var_info[x]->is_last());
-      tolk_assert(stack.get(0).var_idx == x);
+      //stack.drop_vars_except(block0->var_info, x);
+      stack.rearrange_top(origin, x, var_info[x] && var_info[x]->is_last());
+      tolk_assert(stack[0] == x);
+      stack.opt_show();
       stack.s.pop_back();
-      if (block0.is_noreturn()) {
+      stack.modified();
+      if (block0->noreturn()) {
         stack.o.retalt_ = true;
       }
-      if (true || !next_is_terminal_nop) {
+      if (true || !next->is_empty()) {
         stack.o << AsmOp::Custom(origin, "REPEAT:<{");
+        stack.o.indent();
         stack.forget_const();
-        if (block0.is_noreturn()) {
+        if (block0->noreturn()) {
           Stack stack_copy{stack};
-          StackLayoutVars layout1 = stack.vars();
+          StackLayout layout1 = stack.vars();
           stack_copy.mode &= ~Stack::_InlineFunc;
           stack_copy.mode |= Stack::_NeedRetAlt;
-          block0.generate_code_all(stack_copy);
+          block0->generate_code_all(stack_copy);
         } else {
-          StackLayoutVars layout1 = stack.vars();
+          StackLayout layout1 = stack.vars();
           stack.mode &= ~Stack::_InlineFunc;
           stack.mode |= Stack::_NeedRetAlt;
-          block0.generate_code_all(stack);
-          stack.enforce_state(layout1);
+          block0->generate_code_all(stack);
+          stack.enforce_state(origin, std::move(layout1));
+          stack.opt_show();
         }
-        stack.o << AsmOp::Custom(NULL_ORIGIN, "}>");
+        stack.o.undent();
+        stack.o << AsmOp::Custom(nullptr, "}>");
         return true;
       } else {
         stack.o << AsmOp::Custom(origin, "REPEATEND");
         stack.forget_const();
-        StackLayoutVars layout1 = stack.vars();
-        block0.generate_code_all(stack);
-        stack.enforce_state(layout1);
+        StackLayout layout1 = stack.vars();
+        block0->generate_code_all(stack);
+        stack.enforce_state(origin, std::move(layout1));
+        stack.opt_show();
         return false;
       }
     }
     case _Again: {
-      stack.drop_vars_except(block0.entry_var_info());
-      if (block0.is_noreturn()) {
+      stack.drop_vars_except(origin, block0->var_info);
+      stack.opt_show();
+      if (block0->noreturn()) {
         stack.o.retalt_ = true;
       }
-      if (!next_is_terminal_nop || (stack.mode & Stack::_InlineFunc)) {
+      if (!next->is_empty() || inline_func) {
         stack.o << AsmOp::Custom(origin, "AGAIN:<{");
+        stack.o.indent();
         stack.forget_const();
-        StackLayoutVars layout1 = stack.vars();
+        StackLayout layout1 = stack.vars();
         stack.mode &= ~Stack::_InlineFunc;
         stack.mode |= Stack::_NeedRetAlt;
-        block0.generate_code_all(stack);
-        stack.enforce_state(layout1);
-        stack.o << AsmOp::Custom(NULL_ORIGIN, "}>");
+        block0->generate_code_all(stack);
+        stack.enforce_state(origin, std::move(layout1));
+        stack.opt_show();
+        stack.o.undent();
+        stack.o << AsmOp::Custom(nullptr, "}>");
         return true;
       } else {
         stack.o << AsmOp::Custom(origin, "AGAINEND");
         stack.forget_const();
-        StackLayoutVars layout1 = stack.vars();
-        block0.generate_code_all(stack);
-        stack.enforce_state(layout1);
+        StackLayout layout1 = stack.vars();
+        block0->generate_code_all(stack);
+        stack.enforce_state(origin, std::move(layout1));
+        stack.opt_show();
         return false;
       }
     }
     case _Until: {
-      if (block0.is_noreturn()) {
+      // stack.drop_vars_except(block0->var_info);
+      // stack.opt_show();
+      if (block0->noreturn()) {
         stack.o.retalt_ = true;
       }
-      if (true || !next_is_terminal_nop) {
+      if (true || !next->is_empty()) {
         stack.o << AsmOp::Custom(origin, "UNTIL:<{");
+        stack.o.indent();
         stack.forget_const();
         auto layout1 = stack.vars();
         stack.mode &= ~Stack::_InlineFunc;
         stack.mode |= Stack::_NeedRetAlt;
-        block0.generate_code_all(stack);
+        block0->generate_code_all(stack);
         layout1.push_back(left[0]);
-        stack.enforce_state(layout1);
-        stack.o << AsmOp::Custom(NULL_ORIGIN, "}>");
+        stack.enforce_state(origin, std::move(layout1));
+        stack.opt_show();
+        stack.o.undent();
+        stack.o << AsmOp::Custom(nullptr, "}>");
         stack.s.pop_back();
+        stack.modified();
         return true;
       } else {
         stack.o << AsmOp::Custom(origin, "UNTILEND");
         stack.forget_const();
-        StackLayoutVars layout1 = stack.vars();
-        block0.generate_code_all(stack);
+        StackLayout layout1 = stack.vars();
+        block0->generate_code_all(stack);
         layout1.push_back(left[0]);
-        stack.enforce_state(layout1);
+        stack.enforce_state(origin, std::move(layout1));
+        stack.opt_show();
         return false;
       }
     }
     case _While: {
       // while (block0 | left) block1; ...next
       var_idx_t x = left[0];
-      stack.drop_vars_except(block0.entry_var_info());
-      StackLayoutVars layout1 = stack.vars();
-      bool next_empty = false && next_is_terminal_nop;
-      if (block0.is_noreturn()) {
+      stack.drop_vars_except(origin, block0->var_info);
+      stack.opt_show();
+      StackLayout layout1 = stack.vars();
+      bool next_empty = false && next->is_empty();
+      if (block0->noreturn()) {
         stack.o.retalt_ = true;
       }
       stack.o << AsmOp::Custom(origin, "WHILE:<{");
+      stack.o.indent();
       stack.forget_const();
       stack.mode &= ~Stack::_InlineFunc;
       stack.mode |= Stack::_NeedRetAlt;
-      block0.generate_code_all(stack);
-      stack.rearrange_top(x, !next_op.var_info[x] && !block1.entry_var_info()[x]);
+      block0->generate_code_all(stack);
+      stack.rearrange_top(origin, x, !next->var_info[x] && !block1->var_info[x]);
+      stack.opt_show();
       stack.s.pop_back();
+      stack.modified();
+      stack.o.undent();
       Stack stack_copy{stack};
       stack.o << AsmOp::Custom(origin, next_empty ? "}>DO:" : "}>DO<{");
-      block1.generate_code_all(stack_copy);
-      stack_copy.enforce_state(layout1);
       if (!next_empty) {
-        stack.o << AsmOp::Custom(NULL_ORIGIN, "}>");
+        stack.o.indent();
+      }
+      stack_copy.opt_show();
+      block1->generate_code_all(stack_copy);
+      stack_copy.enforce_state(origin, std::move(layout1));
+      stack_copy.opt_show();
+      if (!next_empty) {
+        stack.o.undent();
+        stack.o << AsmOp::Custom(nullptr, "}>");
         return true;
       } else {
         return false;
       }
     }
     case _TryCatch: {
-      if (block0.is_empty_block() && block1.is_empty_block()) {
+      if (block0->is_empty() && block1->is_empty()) {
         return true;
       }
-      if (block0.is_noreturn() || block1.is_noreturn()) {
+      if (block0->noreturn() || block1->noreturn()) {
         stack.o.retalt_ = true;
       }
-      Stack catch_stack{stack.o, stack.unique_constants, stack.named_vars, 0};
+      Stack catch_stack{stack.o, 0};
       std::vector<var_idx_t> catch_vars;
       std::vector<bool> catch_last;
-      for (const VarDescr& var : block1.entry_var_info().list) {
+      for (const VarDescr& var : block1->var_info.list) {
         if (stack.find(var.idx) >= 0) {
           catch_vars.push_back(var.idx);
-          catch_last.push_back(!block0.entry_var_info()[var.idx]);
+          catch_last.push_back(!block0->var_info[var.idx]);
         }
       }
       const size_t block_size = 255;
@@ -904,15 +878,19 @@ bool Op::generate_code_step(Stack& stack, const OpList& parent_ops, size_t self_
       }
       catch_stack.push_new_var(left[0]);
       catch_stack.push_new_var(left[1]);
-      stack.rearrange_top(catch_vars, catch_last);
-      stack.o << AsmOp::Custom(origin, "CONT:<{");
-      if (block1.is_noreturn()) {
+      stack.rearrange_top(origin, catch_vars, catch_last);
+      stack.opt_show();
+      stack.o << AsmOp::Custom(origin, "<{");
+      stack.o.indent();
+      if (block1->noreturn()) {
         catch_stack.mode |= Stack::_NeedRetAlt;
       }
-      block1.generate_code_all(catch_stack);
-      catch_stack.drop_vars_except(next_op.var_info);
-      stack.o << AsmOp::Custom(NULL_ORIGIN, "}>");
-      stack.o << AsmOp::Custom(NULL_ORIGIN, "0b10111010 SETCONTMANY");
+      block1->generate_code_all(catch_stack);
+      catch_stack.drop_vars_except(origin, next->var_info);
+      catch_stack.opt_show();
+      stack.o.undent();
+      stack.o << AsmOp::Custom(nullptr, "}>CONT");
+      stack.o << AsmOp::Custom(origin, "0b10111010 SETCONTMANY");
       for (size_t begin = catch_vars.size(), end = begin; end > 0; end = begin) {
         begin = end >= block_size ? end - block_size : 0;
         stack.o << AsmOp::Custom(origin, std::to_string(end - begin) + " PUSHINT");
@@ -920,18 +898,22 @@ bool Op::generate_code_step(Stack& stack, const OpList& parent_ops, size_t self_
         stack.o << AsmOp::Custom(origin, "SETCONTVARARGS");
       }
       stack.s.erase(stack.s.end() - catch_vars.size(), stack.s.end());
-      stack.o << AsmOp::Custom(origin, "CONT:<{");
-      if (block0.is_noreturn()) {
+      stack.modified();
+      stack.o << AsmOp::Custom(origin, "<{");
+      stack.o.indent();
+      if (block0->noreturn()) {
         stack.mode |= Stack::_NeedRetAlt;
       }
-      block0.generate_code_all(stack);
-      if (block0.is_noreturn()) {
+      block0->generate_code_all(stack);
+      if (block0->noreturn()) {
         stack.s = std::move(catch_stack.s);
-      } else if (!block1.is_noreturn()) {
-        stack.merge_state(catch_stack);
+      } else if (!block1->noreturn()) {
+        stack.merge_state(origin, catch_stack);
       }
-      stack.o << AsmOp::Custom(NULL_ORIGIN, "}>");
-      stack.o << AsmOp::Custom(NULL_ORIGIN, "c1 PUSH");
+      stack.opt_show();
+      stack.o.undent();
+      stack.o << AsmOp::Custom(nullptr, "}>CONT");
+      stack.o << AsmOp::Custom(origin, "c1 PUSH");
       stack.o << AsmOp::Custom(origin, "COMPOSALT");
       stack.o << AsmOp::Custom(origin, "SWAP");
       stack.o << AsmOp::Custom(origin, "TRY");
@@ -942,25 +924,12 @@ bool Op::generate_code_step(Stack& stack, const OpList& parent_ops, size_t self_
   }
 }
 
-void OpList::set_entry_var_info(VarDescrList&& front_var_info) {
-  list.front()->var_info = std::move(front_var_info);
-}
-
-void OpList::generate_code_all(Stack& stack, size_t from) const {
-  for (size_t i = from; i < list.size(); ++i) {
-    // _DebugMark doesn't affect the stack; handle it here to avoid interfering
-    // with optimizations in generate_code_step (e.g. will_now_immediate_throw, drop_vars_except)
-    if (list[i]->cl == Op::_DebugMark) {
-      stack.save_stack_comment();
-      stack.o << AsmOp::DebugMark(list[i]->debug_mark);
-      continue;
-    }
-    int saved_mode = stack.mode;
-    bool cont = list[i]->generate_code_step(stack, *this, i);
-    stack.mode = saved_mode;
-    if (!cont) {
-      break;
-    }
+void Op::generate_code_all(Stack& stack) {
+  int saved_mode = stack.mode;
+  auto cont = generate_code_step(stack);
+  stack.mode = (stack.mode & ~Stack::_ModeSave) | (saved_mode & Stack::_ModeSave);
+  if (cont && next) {
+    next->generate_code_all(stack);
   }
 }
 
@@ -977,18 +946,20 @@ std::string CodeBlob::fift_name(GlobalVarPtr var_ref) {
 }
 
 
-std::vector<AsmOp> CodeBlob::generate_asm_code(int mode) const {
-  AsmOpList out_list;
-  std::vector<td::RefInt256> constants;
-  Stack stack(out_list, constants, vars, mode);
-  tolk_assert(!ops.empty() && ops.front()->cl == Op::_Import);
-  int n_import_width = static_cast<int>(ops.front()->left.size());
-  for (var_idx_t x : ops.front()->left) {
+void CodeBlob::generate_code(std::ostream& os, int mode, int indent) const {
+  AsmOpList out_list(indent, &vars);
+  Stack stack{out_list, mode};
+  tolk_assert(ops && ops->cl == Op::_Import);
+  int n_import_width = static_cast<int>(ops->left.size());
+  for (var_idx_t x : ops->left) {
     stack.push_new_var(x);
   }
-  ops.generate_code_all(stack);
-  stack.apply_wrappers_if_retalt(fun_ref->ident_anchor, require_callxargs && (mode & Stack::_InlineAny) ? n_import_width : -1);
-  return std::move(out_list.list_);
+  ops->generate_code_all(stack);
+  stack.apply_wrappers(fun_ref->ident_anchor, require_callxargs && (mode & Stack::_InlineAny) ? n_import_width : -1);
+  if (G.settings.optimization_level >= 2) {
+    optimize_code(out_list);
+  }
+  out_list.out(os, mode);
 }
 
 }  // namespace tolk

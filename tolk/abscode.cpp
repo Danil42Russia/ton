@@ -26,16 +26,32 @@ namespace tolk {
  * 
  */
 
-std::ostream& operator<<(std::ostream& os, const TmpVar& var) {
-  os << '\'' << var.ir_idx;   // vars are printed out as `'1 '2` (in stack comments, debug info, etc.)
-  if (!var.name.empty()) {
-    os << '_' << var.name;
+void TmpVar::show_as_stack_comment(std::ostream& os) const {
+  if (!name.empty()) {
+    os << name;
+  } else {
+    os << '\'' << ir_idx;
   }
 #ifdef TOLK_DEBUG
-  if (var.purpose) {
-    os << ' ' << var.purpose;    // "purpose" of implicitly created tmp var, like `'15 (binary-op) '16 (glob-var)`
+  // uncomment for detailed stack output, like `'15(binary-op) '16(glob-var)`
+  // if (desc) os << desc;
+#endif
+}
+
+void TmpVar::show(std::ostream& os) const {
+  os << '\'' << ir_idx;   // vars are printed out as `'1 '2` (in stack comments, debug info, etc.)
+  if (!name.empty()) {
+    os << '_' << name;
+  }
+#ifdef TOLK_DEBUG
+  if (purpose) {
+    os << ' ' << purpose;    // "purpose" of implicitly created tmp var, like `'15 (binary-op) '16 (glob-var)`
   }
 #endif
+}
+
+std::ostream& operator<<(std::ostream& os, const TmpVar& var) {
+  var.show(os);
   return os;
 }
 
@@ -258,13 +274,6 @@ void Op::show(std::ostream& os, const std::vector<TmpVar>& vars, const std::stri
       show_var_list(os, left, vars);
       os << " := " << str_const << std::endl;
       break;
-    case _DebugMark:
-      if (false) {    // don't pollute IR code in console with debug marks (they will overwhelm IR list)
-        os << indent << dis;
-        AsmOp::DebugMark(debug_mark).out(os);
-        os << std::endl;
-      }
-      break;
     case _Import:
       os << indent << dis << "IMPORT ";
       show_var_list(os, left, vars);
@@ -290,48 +299,48 @@ void Op::show(std::ostream& os, const std::vector<TmpVar>& vars, const std::stri
       os << indent << dis << "REPEAT ";
       show_var_list(os, left, vars);
       os << ' ';
-      block0.show(os, vars, indent, mode);
+      show_block(os, block0.get(), vars, indent, mode);
       os << std::endl;
       break;
     case _If:
       os << indent << dis << "IF ";
       show_var_list(os, left, vars);
       os << ' ';
-      block0.show(os, vars, indent, mode);
+      show_block(os, block0.get(), vars, indent, mode);
       os << " ELSE ";
-      block1.show(os, vars, indent, mode);
+      show_block(os, block1.get(), vars, indent, mode);
       os << std::endl;
       break;
     case _While:
       os << indent << dis << "WHILE ";
       show_var_list(os, left, vars);
       os << ' ';
-      block0.show(os, vars, indent, mode);
+      show_block(os, block0.get(), vars, indent, mode);
       os << " DO ";
-      block1.show(os, vars, indent, mode);
+      show_block(os, block1.get(), vars, indent, mode);
       os << std::endl;
       break;
     case _Until:
       os << indent << dis << "UNTIL ";
       show_var_list(os, left, vars);
       os << ' ';
-      block0.show(os, vars, indent, mode);
+      show_block(os, block0.get(), vars, indent, mode);
       os << std::endl;
       break;
     case _Again:
       os << indent << dis << "AGAIN ";
       show_var_list(os, left, vars);
       os << ' ';
-      block0.show(os, vars, indent, mode);
-      os << std::endl;
-      break;
-    case _TryCatch:
-      os << indent << dis << "TRYCATCH ";
-      show_var_list(os, left, vars);
+      show_block(os, block0.get(), vars, indent, mode);
       os << std::endl;
       break;
     default:
-      tolk_assert(false);
+      os << indent << dis << "<???" << cl << "> ";
+      show_var_list(os, left, vars);
+      os << " -- ";
+      show_var_list(os, right, vars);
+      os << std::endl;
+      break;
   }
 }
 
@@ -370,11 +379,11 @@ void Op::show_var_list(std::ostream& os, const std::vector<VarDescr>& list, cons
   }
 }
 
-void OpList::show(std::ostream& os, const std::vector<TmpVar>& vars, const std::string& indent, int mode) const {
+void Op::show_block(std::ostream& os, const Op* block, const std::vector<TmpVar>& vars, const std::string& indent, int mode) {
   os << "{" << std::endl;
   std::string sub_indent = indent + "  ";
-  for (const auto& op : list) {
-    op->show(os, vars, sub_indent, mode);
+  for (const Op& op : block) {
+    op.show(os, vars, sub_indent, mode);
   }
   os << indent << "}";
 }
@@ -388,13 +397,14 @@ std::ostream& operator<<(std::ostream& os, const CodeBlob& code) {
 void CodeBlob::print(std::ostream& os, int flags) const {
   os << "CODE BLOB: " << var_cnt << " variables, " << in_var_cnt << " input\n";
   if ((flags & 8) != 0) {
-    for (const TmpVar& var : vars) {
-      os << var << " : " << var.v_type->as_human_readable() << std::endl;
+    for (const auto& var : vars) {
+      var.show(os);
+      os << " : " << var.v_type->as_human_readable() << std::endl;
     }
   }
   os << "------- BEGIN --------\n";
   for (const auto& op : ops) {
-    op->show(os, vars, "", flags);
+    op.show(os, vars, "", flags);
   }
   os << "-------- END ---------\n\n";
 }
@@ -448,7 +458,7 @@ var_idx_t CodeBlob::create_int(AnyV origin, int64_t value, const char* purpose) 
 #endif
   var_idx_t ir_int = var_cnt;
   var_cnt++;
-  add_int_const(origin, {ir_int}, td::make_refint(value));
+  emplace_back(origin, Op::_IntConst, std::vector{ir_int}, td::make_refint(value));
   return ir_int;
 }
 
