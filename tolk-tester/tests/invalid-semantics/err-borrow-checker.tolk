@@ -20,7 +20,7 @@ fun int.incSelfWithOther(mutate self, mutate other: int) {
 // @stderr hint: split a complex expression into several simple ones
 fun errCantBorrow1() {
     var x001 = 10;
-    x001.add(x001!.del());
+    x001.add(x001.del());
 }
 
 
@@ -80,7 +80,7 @@ fun errCantBorrowWithGlobal(d2: Demo) {
     d13.assignB(d2.a += d13.b);                       // ok
     d13.assignB(d2.c = d13.n1.n1);                    // ok
 
-    d13!.assignB(mutateDemoAndGetC(mutate d13));
+    d13.assignB(mutateDemoAndGetC(mutate d13));
 }
 
 // @stderr can not borrow `n73.0` for mutation, because `n73` is already being mutated by `assignment operator`
@@ -112,7 +112,7 @@ fun mutateOverlapping(mutate x: int, mutate p: (int, int)): void {
 fun errCantBorrowInsideTensor(): (int, int) {
     var a19 = 10;
     var b19 = 20;
-    mutateOverlapping(mutate a19, mutate (((a19, b19))!));
+    mutateOverlapping(mutate a19, mutate (((a19, b19))));
     return (a19, b19);
 }
 
@@ -162,3 +162,20 @@ fun cantBorrowAfterReturnMutateSelf(p03: Point) {
     p03.x += (p03.mut().x = 5);
 }
 
+struct JustX { x: int }
+
+fun JustX.id(self): self { return self; }
+fun JustX.bump(mutate self) { self.x += 1; }
+
+// @stderr can not borrow `a19.0` for mutation once again, it is already being mutated by `JustX.bump`
+fun cantBorrowWithSelfFunction() {
+    var a19: [JustX] = [JustX { x: 0 }];
+    (a19.0 = JustX{x: 10}).id().bump();
+}
+
+global t107: (int, int);
+
+// @stderr can not borrow `t107` for mutation, because `t107.0` is already being mutated by `assignment operator`
+fun cantBorrowWhenAssignmentInField() {
+    ((t107 = (1, 2)).0, (t107 = (3, 4)).1, ) = (5, 6, );
+}

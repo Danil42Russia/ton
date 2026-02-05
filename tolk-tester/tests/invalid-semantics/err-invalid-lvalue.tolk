@@ -13,18 +13,16 @@ fun errCallMutatingFunctionWithAssignmentLValue() {
     (t = createEmptyTuple()).push(1);
 }
 
-// @stderr operator `as` can not be used as lvalue
+// @stderr operator `!` can not be used as lvalue
 fun errAsOperatorAsLvalue() {
     var (i, j) = (0, 0);
     (i as int)!.assign10();
     return (i, j);
 }
 
-fun getNullableTuple(): tuple? { return createEmptyTuple(); }
-
 // @stderr function call can not be used as lvalue
 fun errFunctionCallAsLvalue() {
-    tuplePush(mutate getNullableTuple()!, 1);
+    tuplePush(mutate createEmptyTuple(), 1);
 }
 
 @pure
