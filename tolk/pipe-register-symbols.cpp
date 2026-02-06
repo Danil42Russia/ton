@@ -20,7 +20,6 @@
 #include "compiler-state.h"
 #include "generics-helpers.h"
 #include "pack-unpack-serializers.h"
-#include "contract-directive.h"
 #include "td/utils/crypto.h"
 #include <unordered_set>
 
@@ -97,7 +96,7 @@ static void validate_arg_ret_order_of_asm_function(V<ast_asm_body> v_body, int n
 
 static GlobalConstPtr register_constant(V<ast_constant_declaration> v) {
   V<ast_identifier> v_ident = v->get_identifier();
-  GlobalConstData* c_sym = new GlobalConstData(static_cast<std::string>(v_ident->name), v_ident, v->type_node, v->get_init_value(), DocCommentLines(v->doc_lines));
+  GlobalConstData* c_sym = new GlobalConstData(static_cast<std::string>(v_ident->name), v_ident, v->type_node, v->get_init_value());
 
   G.symtable.add_global_symbol(c_sym);
   G.all_constants.push_back(c_sym);
@@ -145,11 +144,11 @@ static EnumDefPtr register_enum(V<ast_enum_declaration> v) {
         err("redeclaration of member `{}`", member_name).fire(v_member);
       }
     }
-    members.emplace_back(new EnumMemberData(std::move(member_name), v_ident, i, v_member->init_value, DocCommentLines(v_member->doc_lines)));
+    members.emplace_back(new EnumMemberData(std::move(member_name), v_ident, i, v_member->init_value));
   }
 
   V<ast_identifier> v_ident = v->get_identifier();
-  EnumDefData* e_sym = new EnumDefData(static_cast<std::string>(v_ident->name), v_ident, v->colon_type, std::move(members), DocCommentLines(v->doc_lines));
+  EnumDefData* e_sym = new EnumDefData(static_cast<std::string>(v_ident->name), v_ident, v->colon_type, std::move(members));
 
   G.symtable.add_global_symbol(e_sym);
   G.all_enums.push_back(e_sym);
@@ -172,10 +171,7 @@ static StructPtr register_struct(V<ast_struct_declaration> v, StructPtr base_str
         err("redeclaration of field `{}`", field_name).fire(v_field);
       }
     }
-    fields.emplace_back(new StructFieldData(std::move(field_name), v_ident, i, v_field->is_private, v_field->is_readonly, v_field->type_node, v_field->default_value, DocCommentLines(v_field->doc_lines)));
-  }
-  if (fields.size() >= 64) {
-    err("too big struct (64 or more fields)").fire(v->get_identifier());
+    fields.emplace_back(new StructFieldData(std::move(field_name), v_ident, i, v_field->is_private, v_field->is_readonly, v_field->type_node, v_field->default_value));
   }
   if (fields.size() >= 64) {
     err("too big struct (64 or more fields)").fire(v->get_identifier());
@@ -205,7 +201,7 @@ static StructPtr register_struct(V<ast_struct_declaration> v, StructPtr base_str
     name = v_ident->name;
   }
   const GenericsDeclaration* genericTs = nullptr;   // at registering it's null; will be assigned after types resolving
-  StructData* s_sym = new StructData(std::move(name), v_ident, std::move(fields), opcode, v->overflow1023_policy, DocCommentLines(v->doc_lines), v->abi_minimalMsgValue, v->abi_preferredSendMode, genericTs, substitutedTs, v);
+  StructData* s_sym = new StructData(std::move(name), v_ident, std::move(fields), opcode, v->overflow1023_policy, genericTs, substitutedTs, v);
   s_sym->base_struct_ref = base_struct_ref;   // for `Container<int>`, here is `Container<T>`
 
   G.symtable.add_global_symbol(s_sym);
@@ -258,7 +254,7 @@ static FunctionPtr register_function(V<ast_function_declaration> v, FunctionPtr 
 
   const GenericsDeclaration* genericTs = nullptr;   // at registering it's null; will be assigned after types resolving
   FunctionBody f_body = v->get_body()->kind == ast_block_statement ? static_cast<FunctionBody>(new FunctionBodyCode) : static_cast<FunctionBody>(new FunctionBodyAsm);
-  FunctionData* f_sym = new FunctionData(std::move(name), v_ident, std::move(method_name), v->receiver_type_node, v->return_type_node, std::move(parameters), 0, v->inline_mode, genericTs, substitutedTs, DocCommentLines(v->doc_lines), f_body, v);
+  FunctionData* f_sym = new FunctionData(std::move(name), v_ident, std::move(method_name), v->receiver_type_node, v->return_type_node, std::move(parameters), 0, v->inline_mode, genericTs, substitutedTs, f_body, v);
   f_sym->base_fun_ref = base_fun_ref;   // for `f<int>`, here is `f<T>`; for a lambda, a containing function
 
   if (auto v_asm = v->get_body()->try_as<ast_asm_body>()) {
@@ -274,6 +270,11 @@ static FunctionPtr register_function(V<ast_function_declaration> v, FunctionPtr 
     f_sym->tvm_method_id = v->tvm_method_id;
   } else if (v->flags & FunctionData::flagContractGetter) {
     f_sym->tvm_method_id = calculate_tvm_method_id_by_func_name(f_identifier);
+    for (FunctionPtr other : G.all_contract_getters) {
+      if (other->tvm_method_id == f_sym->tvm_method_id) {
+        err("GET methods hash collision: `{}` and `{}` produce the same hash. Consider renaming one of these functions.", other, f_sym).fire(v);
+      }
+    }
   } else if (v->flags & FunctionData::flagIsEntrypoint) {
     f_sym->tvm_method_id = calculate_tvm_method_id_for_entrypoint(f_identifier);
   }
@@ -288,32 +289,26 @@ static FunctionPtr register_function(V<ast_function_declaration> v, FunctionPtr 
     G.all_methods.push_back(f_sym);
   }
   G.all_functions.push_back(f_sym);
+  if (f_sym->is_contract_getter()) {
+    G.all_contract_getters.push_back(f_sym);
+  }
   v->mutate()->assign_fun_ref(f_sym);
   return f_sym;
 }
 
-static void iterate_through_file_symbols(SrcFilePtr file, bool is_imported, std::unordered_set<SrcFilePtr>& seen) {
+static void iterate_through_file_symbols(const SrcFile* file, std::unordered_set<const SrcFile*>& seen) {
   if (!seen.insert(file).second) {
     return;
   }
   tolk_assert(file && file->ast);
 
-  // first pass: detect `contract XXX { ... }` anywhere in a file, before processing all declarations
-  for (AnyV v : file->ast->as<ast_tolk_file>()->get_toplevel_declarations()) {
-    if (v->kind == ast_contract_directive) {
-      tolk_assert(!file->has_contract_directive());
-      file->mutate()->assign_contract_directive(parse_contract_directive(v));
-      break;
-    }
-  }
-
-  // second pass: register all declarations in symtable (functions, structs, etc.)
   for (AnyV v : file->ast->as<ast_tolk_file>()->get_toplevel_declarations()) {
     switch (v->kind) {
       case ast_import_directive:
         // on `import "another-file.tolk"`, register symbols from that file at first
-        iterate_through_file_symbols(v->as<ast_import_directive>()->file, true, seen);
+        iterate_through_file_symbols(v->as<ast_import_directive>()->file, seen);
         break;
+
       case ast_constant_declaration:
         register_constant(v->as<ast_constant_declaration>());
         break;
@@ -329,30 +324,9 @@ static void iterate_through_file_symbols(SrcFilePtr file, bool is_imported, std:
       case ast_struct_declaration:
         register_struct(v->as<ast_struct_declaration>());
         break;
-      case ast_function_declaration: {
-        auto v_fun = v->as<ast_function_declaration>();
-        bool is_entrypoint = v_fun->flags & FunctionData::flagIsEntrypoint;    // fun main / onInternalMessage / onBouncedMessage
-        bool is_get_method = v_fun->flags & FunctionData::flagContractGetter;  // get fun seqno
-        if (is_entrypoint || is_get_method) {
-          // when importing a file with `contract`, its onInternalMessage and getters are not imported;
-          // it allows having multiple contracts importing one another, "seeing" only declarations;
-          // it also allows writing external scripts: `import "contract"` + `fun main` don't conflict
-          if (is_imported && file->has_contract_directive()) {
-            // remember `get fun seqno()` on import "wallet" for error messages if used incorrectly
-            G.skipped_imported_getters.emplace_back(v_fun->get_identifier()->name, file);
-            break;    // v_fun->fun_ref is left nullptr in AST
-          }
-          // if the main input file has `contract`, it should contain all getters within,
-          // we do not allow `import "something"` having `get fun` inside;
-          // we force the convention: all getters to be visible at a glance, in the main file
-          SrcFilePtr entrypoint_file = G.all_src_files.get_entrypoint_file();
-          if (entrypoint_file->has_contract_directive() && file != entrypoint_file) {
-            err("all contract entrypoints must be placed in the contract file `{}`\n""hint: keep `onInternalMessage` and `get fun` just below `contract`, not in other files", entrypoint_file->extract_short_name()).fire(v_fun->get_identifier());
-          }
-        }
-        register_function(v_fun);
+      case ast_function_declaration:
+        register_function(v->as<ast_function_declaration>());
         break;
-      }
       default:
         break;
     }
@@ -360,9 +334,9 @@ static void iterate_through_file_symbols(SrcFilePtr file, bool is_imported, std:
 }
 
 void pipeline_register_global_symbols() {
-  std::unordered_set<SrcFilePtr> seen;
-  iterate_through_file_symbols(G.all_src_files.get_stdlib_common_file(), false, seen);
-  iterate_through_file_symbols(G.all_src_files.get_entrypoint_file(), false, seen);
+  std::unordered_set<const SrcFile*> seen;
+  iterate_through_file_symbols(G.all_src_files.get_stdlib_common_file(), seen);
+  iterate_through_file_symbols(G.all_src_files.get_entrypoint_file(), seen);
 }
 
 FunctionPtr pipeline_register_instantiated_generic_function(FunctionPtr base_fun_ref, AnyV cloned_v, std::string&& name, const GenericsSubstitutions* substitutedTs) {
