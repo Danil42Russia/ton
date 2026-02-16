@@ -68,12 +68,6 @@ AnnotationKind Vertex<ast_annotation>::parse_kind(std::string_view name) {
   if (name == "@on_bounced_policy") {
     return AnnotationKind::on_bounced_policy;
   }
-  if (name == "@abi.minimalMsgValue") {
-    return AnnotationKind::abi_minimalMsgValue;
-  }
-  if (name == "@abi.preferredSendMode") {
-    return AnnotationKind::abi_preferredSendMode;
-  }
 
   // no special treating, allow with or without arguments, don't analyze
   if (name == "@custom" || name.starts_with("@custom.") || name == "@test" || name.starts_with("@test.") || name == "@deprecated") {
@@ -230,7 +224,7 @@ void Vertex<ast_local_var_lhs>::assign_var_ref(LocalVarPtr var_ref) {
   this->var_ref = var_ref;
 }
 
-void Vertex<ast_import_directive>::assign_src_file(SrcFilePtr file) {
+void Vertex<ast_import_directive>::assign_src_file(const SrcFile* file) {
   this->file = file;
 }
 

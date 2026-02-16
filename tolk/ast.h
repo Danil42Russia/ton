@@ -137,8 +137,6 @@ enum ASTNodeKind {
   ast_enum_body,
   ast_enum_declaration,
   ast_tolk_required_version,
-  ast_contract_directive_item,
-  ast_contract_directive,
   ast_import_directive,
   ast_tolk_file,
 };
@@ -151,8 +149,6 @@ enum class AnnotationKind {
   pure,
   overflow1023_policy,
   on_bounced_policy,
-  abi_minimalMsgValue,
-  abi_preferredSendMode,
   custom,
   unknown,
 };
@@ -1300,7 +1296,6 @@ struct Vertex<ast_annotation> final : ASTOtherVararg {
   AnnotationKind kind;
 
   auto get_arg() const { return children.at(0)->as<ast_tensor>(); }
-  SrcRange keyword_range() const { return SrcRange::span(range, static_cast<int>(name.size())); }
 
   static AnnotationKind parse_kind(std::string_view name);
 
@@ -1326,7 +1321,6 @@ struct Vertex<ast_function_declaration> final : ASTOtherVararg {
   AnyTypeV receiver_type_node;            // for `fun builder.storeInt`, here is `builder`
   AnyTypeV return_type_node;              // if unspecified (nullptr), means "auto infer"
   V<ast_genericsT_list> genericsT_list;   // for non-generics it's nullptr
-  DocCommentLines doc_lines;              // from /// doc-comments above declaration
   int tvm_method_id;                      // specified via @method_id annotation
   int flags;                              // from enum in FunctionData
   FunctionInlineMode inline_mode;         // from annotations like `@inline` or auto-detected "in-place"
@@ -1338,9 +1332,9 @@ struct Vertex<ast_function_declaration> final : ASTOtherVararg {
   Vertex* mutate() const { return const_cast<Vertex*>(this); }
   void assign_fun_ref(FunctionPtr fun_ref);
 
-  Vertex(SrcRange range, V<ast_identifier> name_identifier, V<ast_parameter_list> parameters, AnyV body, AnyTypeV receiver_type_node, AnyTypeV return_type_node, V<ast_genericsT_list> genericsT_list, DocCommentLines doc_lines, int tvm_method_id, int flags, FunctionInlineMode inline_mode)
+  Vertex(SrcRange range, V<ast_identifier> name_identifier, V<ast_parameter_list> parameters, AnyV body, AnyTypeV receiver_type_node, AnyTypeV return_type_node, V<ast_genericsT_list> genericsT_list, int tvm_method_id, int flags, FunctionInlineMode inline_mode)
     : ASTOtherVararg(ast_function_declaration, range, {name_identifier, parameters, body})
-    , receiver_type_node(receiver_type_node), return_type_node(return_type_node), genericsT_list(genericsT_list), doc_lines(std::move(doc_lines)), tvm_method_id(tvm_method_id), flags(flags), inline_mode(inline_mode) {}
+    , receiver_type_node(receiver_type_node), return_type_node(return_type_node), genericsT_list(genericsT_list), tvm_method_id(tvm_method_id), flags(flags), inline_mode(inline_mode) {}
 };
 
 template<>
@@ -1367,7 +1361,6 @@ template<>
 struct Vertex<ast_constant_declaration> final : ASTOtherVararg {
   GlobalConstPtr const_ref = nullptr;          // filled after register
   AnyTypeV type_node;                          // exists for `const op: int = rhs`, otherwise nullptr
-  DocCommentLines doc_lines;                   // from /// doc-comments above declaration
 
   auto get_identifier() const { return children.at(0)->as<ast_identifier>(); }
   AnyExprV get_init_value() const { return child_as_expr(1); }
@@ -1375,9 +1368,9 @@ struct Vertex<ast_constant_declaration> final : ASTOtherVararg {
   Vertex* mutate() const { return const_cast<Vertex*>(this); }
   void assign_const_ref(GlobalConstPtr const_ref);
 
-  Vertex(SrcRange range, V<ast_identifier> name_identifier, AnyTypeV type_node, AnyExprV init_value, DocCommentLines doc_lines)
+  Vertex(SrcRange range, V<ast_identifier> name_identifier, AnyTypeV type_node, AnyExprV init_value)
     : ASTOtherVararg(ast_constant_declaration, range, {name_identifier, init_value})
-    , type_node(type_node), doc_lines(std::move(doc_lines)) {}
+    , type_node(type_node) {}
 };
 
 template<>
@@ -1403,7 +1396,6 @@ template<>
 // ast_struct_field is one field at struct declaration
 // example: `struct Point { x: int, y: int }` is struct declaration, its body contains 2 fields
 struct Vertex<ast_struct_field> final : ASTOtherVararg {
-  DocCommentLines doc_lines;      // from /// doc-comments above field
   bool is_private;                // declared as `private field: int`
   bool is_readonly;               // declared as `readonly field: int`
   AnyTypeV type_node;             // always exists, typing struct fields is mandatory
@@ -1411,9 +1403,9 @@ struct Vertex<ast_struct_field> final : ASTOtherVararg {
 
   auto get_identifier() const { return children.at(0)->as<ast_identifier>(); }
 
-  Vertex(SrcRange range, V<ast_identifier> name_identifier, DocCommentLines doc_lines, bool is_private, bool is_readonly, AnyExprV default_value, AnyTypeV type_node)
+  Vertex(SrcRange range, V<ast_identifier> name_identifier, bool is_private, bool is_readonly, AnyExprV default_value, AnyTypeV type_node)
     : ASTOtherVararg(ast_struct_field, range, {name_identifier})
-    , doc_lines(std::move(doc_lines)), is_private(is_private), is_readonly(is_readonly), type_node(type_node), default_value(default_value) {}
+    , is_private(is_private), is_readonly(is_readonly), type_node(type_node), default_value(default_value) {}
 };
 
 template<>
@@ -1436,9 +1428,6 @@ template<>
 struct Vertex<ast_struct_declaration> final : ASTOtherVararg {
   StructPtr struct_ref = nullptr;           // filled after register
   V<ast_genericsT_list> genericsT_list;     // exists for `Wrapper<T>`; otherwise, nullptr
-  DocCommentLines doc_lines;                // from /// doc-comments above declaration
-  AnyExprV abi_minimalMsgValue;             // from @abi.minimalMsgValue(expr)
-  AnyExprV abi_preferredSendMode;           // from @abi.preferredSendMode(expr)
   StructData::Overflow1023Policy overflow1023_policy;
 
   auto get_identifier() const { return children.at(0)->as<ast_identifier>(); }
@@ -1449,23 +1438,22 @@ struct Vertex<ast_struct_declaration> final : ASTOtherVararg {
   Vertex* mutate() const { return const_cast<Vertex*>(this); }
   void assign_struct_ref(StructPtr struct_ref);
 
-  Vertex(SrcRange range, V<ast_identifier> name_identifier, V<ast_genericsT_list> genericsT_list, DocCommentLines doc_lines, AnyExprV abi_minimalMsgValue, AnyExprV abi_preferredSendMode, StructData::Overflow1023Policy overflow1023_policy, AnyExprV opcode, V<ast_struct_body> struct_body)
+  Vertex(SrcRange range, V<ast_identifier> name_identifier, V<ast_genericsT_list> genericsT_list, StructData::Overflow1023Policy overflow1023_policy, AnyExprV opcode, V<ast_struct_body> struct_body)
     : ASTOtherVararg(ast_struct_declaration, range, {name_identifier, opcode, struct_body})
-    , genericsT_list(genericsT_list), doc_lines(std::move(doc_lines)), abi_minimalMsgValue(abi_minimalMsgValue), abi_preferredSendMode(abi_preferredSendMode), overflow1023_policy(overflow1023_policy) {}
+    , genericsT_list(genericsT_list), overflow1023_policy(overflow1023_policy) {}
 };
 
 template<>
 // ast_enum_member is one member at enum declaration
 // example: `enum Color { Red = 1, Green, Blue }` is enum declaration, its body contains 3 members
 struct Vertex<ast_enum_member> final : ASTOtherVararg {
-  DocCommentLines doc_lines; // from /// doc-comments above member
-  AnyExprV init_value;       // nullptr if no default
+  AnyExprV init_value;         // nullptr if no default
 
   auto get_identifier() const { return children.at(0)->as<ast_identifier>(); }
 
-  Vertex(SrcRange range, V<ast_identifier> name_identifier, DocCommentLines doc_lines, AnyExprV init_value)
+  Vertex(SrcRange range, V<ast_identifier> name_identifier, AnyExprV init_value)
     : ASTOtherVararg(ast_enum_member, range, {name_identifier})
-    , doc_lines(std::move(doc_lines)), init_value(init_value) {}
+    , init_value(init_value) {}
 };
 
 template<>
@@ -1487,7 +1475,6 @@ template<>
 struct Vertex<ast_enum_declaration> final : ASTOtherVararg {
   EnumDefPtr enum_ref = nullptr;          // filled after register
   AnyTypeV colon_type = nullptr;          // serialization type after `:` if exists
-  DocCommentLines doc_lines;              // from /// doc-comments above declaration
 
   auto get_identifier() const { return children.at(0)->as<ast_identifier>(); }
   auto get_enum_body() const { return children.at(1)->as<ast_enum_body>(); }
@@ -1495,9 +1482,9 @@ struct Vertex<ast_enum_declaration> final : ASTOtherVararg {
   Vertex* mutate() const { return const_cast<Vertex*>(this); }
   void assign_enum_ref(EnumDefPtr enum_ref);
 
-  Vertex(SrcRange range, V<ast_identifier> name_identifier, AnyTypeV colon_type, DocCommentLines doc_lines, V<ast_enum_body> enum_body)
+  Vertex(SrcRange range, V<ast_identifier> name_identifier, AnyTypeV colon_type, V<ast_enum_body> enum_body)
     : ASTOtherVararg(ast_enum_declaration, range, {name_identifier, enum_body})
-    , colon_type(colon_type), doc_lines(std::move(doc_lines)) {}
+    , colon_type(colon_type) {}
 };
 
 template<>
@@ -1513,44 +1500,17 @@ struct Vertex<ast_tolk_required_version> final : ASTOtherLeaf {
 };
 
 template<>
-// todo
-struct Vertex<ast_contract_directive_item> final : ASTOtherLeaf {
-  std::string_view name;
-  AnyExprV v_as_expr;
-  AnyTypeV v_as_type;
-
-  bool is_value_expr() const { return v_as_expr != nullptr; }
-  bool is_value_type() const { return v_as_type != nullptr; }
-  SrcRange name_range() const { return SrcRange::span(range, static_cast<int>(name.size())); }
-
-  Vertex(SrcRange range, std::string_view name, AnyExprV v_as_expr, AnyTypeV v_as_type)
-    : ASTOtherLeaf(ast_contract_directive_item, range)
-    , name(name), v_as_expr(v_as_expr), v_as_type(v_as_type) {}
-};
-
-template<>
-// todo
-struct Vertex<ast_contract_directive> final : ASTOtherVararg {
-  int size_items() const { return size() - 1; }
-  auto get_identifier() const { return children.at(0)->as<ast_identifier>(); }
-  auto get_ith_item(int i) const { return children.at(i + 1)->as<ast_contract_directive_item>(); }
-
-  Vertex(SrcRange range, std::vector<AnyV>&& name_and_items)
-    : ASTOtherVararg(ast_contract_directive, range, std::move(name_and_items)) {}
-};
-
-template<>
 // ast_import_directive is an import at the top of the file
 // examples: `import "another.tolk"` / `import "@stdlib/tvm-dicts"`
 struct Vertex<ast_import_directive> final : ASTOtherVararg {
-  SrcFilePtr file = nullptr;    // assigned after imports have been resolved, just after parsing a file to ast
+  const SrcFile* file = nullptr;    // assigned after imports have been resolved, just after parsing a file to ast
 
   auto get_file_leaf() const { return children.at(0)->as<ast_string_const>(); }
 
   std::string get_file_name() const { return static_cast<std::string>(children.at(0)->as<ast_string_const>()->str_val); }
 
   Vertex* mutate() const { return const_cast<Vertex*>(this); }
-  void assign_src_file(SrcFilePtr file);
+  void assign_src_file(const SrcFile* file);
 
   Vertex(SrcRange range, V<ast_string_const> file_name)
     : ASTOtherVararg(ast_import_directive, range, {file_name}) {}
@@ -1562,11 +1522,11 @@ template<>
 // particularly, it contains imports that lead to loading other files
 // a whole program consists of multiple parsed files, each of them has a parsed ast tree (stdlib is also parsed)
 struct Vertex<ast_tolk_file> final : ASTOtherVararg {
-  SrcFilePtr file;
+  const SrcFile* const file;
 
   const std::vector<AnyV>& get_toplevel_declarations() const { return children; }
 
-  Vertex(SrcFilePtr file, SrcRange range, std::vector<AnyV> toplevel_declarations)
+  Vertex(const SrcFile* file, SrcRange range, std::vector<AnyV> toplevel_declarations)
     : ASTOtherVararg(ast_tolk_file, range, std::move(toplevel_declarations))
     , file(file) {}
 };
