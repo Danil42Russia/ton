@@ -18,7 +18,7 @@
 #include "ast.h"
 #include "compilation-errors.h"
 #include "type-system.h"
-#include "overload-resolution.h"
+#include "td/utils/crypto.h"
 
 /*
  *   This module implements serializing different types to/from cells.
@@ -45,46 +45,32 @@ std::vector<var_idx_t> gen_inline_fun_call_in_place(CodeBlob& code, TypePtr ret_
 
 bool is_type_cellT(TypePtr any_type) {
   if (const TypeDataStruct* t_struct = any_type->try_as<TypeDataStruct>()) {
-    return t_struct->struct_ref->is_instantiation_of_CellT();
+    StructPtr struct_ref = t_struct->struct_ref;
+    return struct_ref->is_instantiation_of_generic_struct() && struct_ref->base_struct_ref->name == "Cell";
   }
   return false;
 }
 
-// Any type alias or struct can have custom pack/unpack functions declared:
+// For any type alias, one can declare custom pack/unpack functions:
 // > type TelegramString = slice
 // > fun TelegramString.packToBuilder(self, mutate b: builder) { ... }
 // > fun TelegramString.unpackFromSlice(mutate s: slice): TelegramString { ... }
-// It's checked in advance that those methods, if existed, are declared correctly.
-CustomPackUnpackF get_custom_pack_unpack_function(TypePtr receiver_type, std::vector<MethodCallCandidate>* out_candidates) {
-  // a receiver is not a primitive, so `MyInt` won't collide with `int.packToBuilder` (the latter is disallowed)
-  CustomPackUnpackF f{nullptr, nullptr};
-
-  // while inferring types and generic functions, output generic candidates
-  // for `fun SomeStruct<T>.packToBuilder`, so that it would be instantiated for T
-  std::vector<MethodCallCandidate> c_pack = resolve_methods_for_call(receiver_type, "packToBuilder", false);
-  std::vector<MethodCallCandidate> c_unpack = resolve_methods_for_call(receiver_type, "unpackFromSlice", false);
-  if (out_candidates) {
-    out_candidates->insert(out_candidates->end(), c_pack.begin(), c_pack.end());
-    out_candidates->insert(out_candidates->end(), c_unpack.begin(), c_unpack.end());
-  }
-
-  for (const MethodCallCandidate& c : c_pack) {
-    if (!c.is_generic() && c.method_ref->receiver_type->equal_to(receiver_type)) {
-      if (f.f_pack) {
-        err("ambiguous method, both `{}` and `{}` are applicable", f.f_pack, c.method_ref).fire(f.f_pack->ident_anchor);
-      }
-      f.f_pack = c.method_ref;
+// It's externally checked in advance that it's declared correctly.
+void get_custom_pack_unpack_function(TypePtr receiver_type, FunctionPtr& f_pack, FunctionPtr& f_unpack) {
+  f_pack = f_unpack = nullptr;
+  if (const TypeDataAlias* t_alias = receiver_type->try_as<TypeDataAlias>()) {
+    if (t_alias->alias_ref->is_instantiation_of_generic_alias()) {
+      // does not work for generic aliases currently, because `MyAlias<ConcreteT>.pack` was not instantiated earlier
+      return;
+    }
+    std::string receiver_name = t_alias->alias_ref->as_human_readable();
+    if (const Symbol* sym = lookup_global_symbol(receiver_name + ".packToBuilder")) {
+      f_pack = sym->try_as<FunctionPtr>();
+    }
+    if (const Symbol* sym = lookup_global_symbol(receiver_name + ".unpackFromSlice")) {
+      f_unpack = sym->try_as<FunctionPtr>();                                           
     }
   }
-  for (const MethodCallCandidate& c : c_unpack) {
-    if (!c.is_generic() && c.method_ref->receiver_type->equal_to(receiver_type)) {
-      if (f.f_unpack) {
-        err("ambiguous method, both `{}` and `{}` are applicable", f.f_unpack, c.method_ref).fire(f.f_unpack->ident_anchor);
-      }
-      f.f_unpack = c.method_ref;
-    }
-  }
-  return f;
 }
 
 // --------------------------------------------
@@ -95,149 +81,128 @@ CustomPackUnpackF get_custom_pack_unpack_function(TypePtr receiver_type, std::ve
 //
 
 
-PackContext::PackContext(CodeBlob& code, AnyV origin, std::vector<var_idx_t> ir_builder, std::vector<var_idx_t> ir_options)
+PackContext::PackContext(CodeBlob& code, AnyV origin, std::vector<var_idx_t> ir_builder, const std::vector<var_idx_t>& ir_options)
   : code(code)
   , origin(origin)
   , f_storeInt(lookup_function("builder.storeInt"))
   , f_storeUint(lookup_function("builder.storeUint"))
-  , ir_options(std::move(ir_options))
   , ir_builder(std::move(ir_builder))
-  , ir_builder0(this->ir_builder[0]) {
+  , ir_builder0(this->ir_builder[0])
+  , option_skipBitsNValidation(ir_options[0]) {
 }
 
 void PackContext::storeInt(var_idx_t ir_idx, int len) const {
   std::vector args = { ir_builder0, ir_idx, code.create_int(origin, len, "(storeW)") };
-  code.add_call(origin, ir_builder, std::move(args), f_storeInt);
+  code.emplace_back(origin, Op::_Call, ir_builder, std::move(args), f_storeInt);
 }
 
 void PackContext::storeUint(var_idx_t ir_idx, int len) const {
   std::vector args = { ir_builder0, ir_idx, code.create_int(origin, len, "(storeW)") };
-  code.add_call(origin, ir_builder, std::move(args), f_storeUint);
+  code.emplace_back(origin, Op::_Call, ir_builder, std::move(args), f_storeUint);
 }
 
 void PackContext::storeUint_var(var_idx_t ir_idx, var_idx_t ir_len) const {
   std::vector args = { ir_builder0, ir_idx, ir_len };
-  code.add_call(origin, ir_builder, std::move(args), f_storeUint);
+  code.emplace_back(origin, Op::_Call, ir_builder, std::move(args), f_storeUint);
 }
 
 void PackContext::storeBool(var_idx_t ir_idx) const {
   std::vector args = { ir_builder0, ir_idx };
-  code.add_call(origin, ir_builder, std::move(args), lookup_function("builder.storeBool"));
+  code.emplace_back(origin, Op::_Call, ir_builder, std::move(args), lookup_function("builder.storeBool"));
 }
 
 void PackContext::storeCoins(var_idx_t ir_idx) const {
   std::vector args = { ir_builder0, ir_idx };
-  code.add_call(origin, ir_builder, std::move(args), lookup_function("builder.storeCoins"));
+  code.emplace_back(origin, Op::_Call, ir_builder, std::move(args), lookup_function("builder.storeCoins"));
 }
 
 void PackContext::storeRef(var_idx_t ir_idx) const {
   std::vector args = { ir_builder0, ir_idx };
-  code.add_call(origin, ir_builder, std::move(args), lookup_function("builder.storeRef"));
+  code.emplace_back(origin, Op::_Call, ir_builder, std::move(args), lookup_function("builder.storeRef"));
 }
 
 void PackContext::storeMaybeRef(var_idx_t ir_idx) const {
   std::vector args = { ir_builder0, ir_idx };
-  code.add_call(origin, ir_builder, std::move(args), lookup_function("builder.storeMaybeRef"));
+  code.emplace_back(origin, Op::_Call, ir_builder, std::move(args), lookup_function("builder.storeMaybeRef"));
 }
 
 void PackContext::storeAddressInt(var_idx_t ir_idx) const {
   std::vector args = { ir_builder0, ir_idx };
-  code.add_call(origin, ir_builder, std::move(args), lookup_function("builder.storeAddress"));
+  code.emplace_back(origin, Op::_Call, ir_builder, std::move(args), lookup_function("builder.storeAddress"));
 }
 
 void PackContext::storeAddressAny(var_idx_t ir_idx) const {
   std::vector args = { ir_builder0, ir_idx };
-  code.add_call(origin, ir_builder, std::move(args), lookup_function("builder.storeAddressAny"));
+  code.emplace_back(origin, Op::_Call, ir_builder, std::move(args), lookup_function("builder.storeAddressAny"));
 }
 
 void PackContext::storeBuilder(var_idx_t ir_idx) const {
   std::vector args = { ir_builder0, ir_idx };
-  code.add_call(origin, ir_builder, std::move(args), lookup_function("builder.storeBuilder"));
+  code.emplace_back(origin, Op::_Call, ir_builder, std::move(args), lookup_function("builder.storeBuilder"));
 }
 
 void PackContext::storeSlice(var_idx_t ir_idx) const {
   std::vector args = { ir_builder0, ir_idx };
-  code.add_call(origin, ir_builder, std::move(args), lookup_function("builder.storeSlice"));
+  code.emplace_back(origin, Op::_Call, ir_builder, std::move(args), lookup_function("builder.storeSlice"));
 }
 
 void PackContext::storeOpcode(PackOpcode opcode) const {
   std::vector args = { ir_builder0, code.create_int(origin, opcode.pack_prefix, "(struct-prefix)"), code.create_int(origin, opcode.prefix_len, "(storeW)") };
-  code.add_call(origin, ir_builder, std::move(args), f_storeUint);
+  code.emplace_back(origin, Op::_Call, ir_builder, std::move(args), f_storeUint);
 }
 
 
-UnpackContext::UnpackContext(CodeBlob& code, AnyV origin, std::vector<var_idx_t> ir_slice, std::vector<var_idx_t> ir_options)
+UnpackContext::UnpackContext(CodeBlob& code, AnyV origin, std::vector<var_idx_t> ir_slice, const std::vector<var_idx_t>& ir_options)
   : code(code)
   , origin(origin)
   , f_loadInt(lookup_function("slice.loadInt"))
   , f_loadUint(lookup_function("slice.loadUint"))
   , f_skipBits(lookup_function("slice.skipBits"))
-  , ir_options(std::move(ir_options))
   , ir_slice(std::move(ir_slice))
-  , ir_slice0(this->ir_slice[0]) {
+  , ir_slice0(this->ir_slice[0])
+  , option_assertEndAfterReading(ir_options[0])
+  , option_throwIfOpcodeDoesNotMatch(ir_options[1]) {
 }
 
 std::vector<var_idx_t> UnpackContext::loadInt(int len, const char* debug_desc) const {
   std::vector args = { ir_slice0, code.create_int(origin, len, "(loadW)") };
   std::vector result = code.create_tmp_var(TypeDataInt::create(), origin, debug_desc);
-  code.add_call(origin, {ir_slice0, result[0]}, std::move(args), f_loadInt);
+  code.emplace_back(origin, Op::_Call, std::vector{ir_slice0, result[0]}, std::move(args), f_loadInt);
   return result;
 }
 
 std::vector<var_idx_t> UnpackContext::loadUint(int len, const char* debug_desc) const {
   std::vector args = { ir_slice0, code.create_int(origin, len, "(loadW)") };
   std::vector result = code.create_tmp_var(TypeDataInt::create(), origin, debug_desc);
-  code.add_call(origin, {ir_slice0, result[0]}, std::move(args), f_loadUint);
+  code.emplace_back(origin, Op::_Call, std::vector{ir_slice0, result[0]}, std::move(args), f_loadUint);
   return result;
-}
-
-std::vector<var_idx_t> UnpackContext::loadRef(const char* debug_desc) const {
-  std::vector args = ir_slice;
-  std::vector result = code.create_tmp_var(TypeDataCell::create(), origin, debug_desc);
-  code.add_call(origin, {ir_slice0, result[0]}, std::move(args), lookup_function("slice.loadRef"));
-  return result;
-}
-
-std::vector<var_idx_t> UnpackContext::loadMaybeRef(const char* debug_desc) const {
-  std::vector args = ir_slice;
-  std::vector ir_result = code.create_tmp_var(TypeDataCell::create(), origin, debug_desc);
-  code.add_call(origin, {ir_slice0, ir_result[0]}, std::move(args), lookup_function("slice.loadMaybeRef"));
-  return ir_result;
 }
 
 void UnpackContext::loadAndCheckOpcode(PackOpcode opcode) const {
   std::vector ir_prefix_eq = code.create_tmp_var(TypeDataInt::create(), origin, "(prefix-eq)");
   std::vector args = { ir_slice0, code.create_int(origin, opcode.pack_prefix, "(pack-prefix)"), code.create_int(origin, opcode.prefix_len, "(prefix-len)") };
-  code.add_call(origin, {ir_slice0, ir_prefix_eq[0]}, std::move(args), lookup_function("slice.tryStripPrefix"));
-  std::vector args_throwifnot = { option_throwIfOpcodeDoesNotMatch(), ir_prefix_eq[0] };
-  code.add_call(origin, {}, std::move(args_throwifnot), lookup_function("__throw_ifnot"));
+  code.emplace_back(origin, Op::_Call, std::vector{ir_slice0, ir_prefix_eq[0]}, std::move(args), lookup_function("slice.tryStripPrefix"));
+  std::vector args_throwifnot = { option_throwIfOpcodeDoesNotMatch, ir_prefix_eq[0] };
+  Op& op_assert = code.emplace_back(origin, Op::_Call, std::vector<var_idx_t>{}, std::move(args_throwifnot), lookup_function("__throw_ifnot"));
+  op_assert.set_impure_flag();
 }
 
 void UnpackContext::skipBits(int len) const {
   std::vector args = { ir_slice0, code.create_int(origin, len, "(skipW)") };
-  code.add_call(origin, ir_slice, std::move(args), f_skipBits);
+  code.emplace_back(origin, Op::_Call, ir_slice, std::move(args), f_skipBits);
 }
 
 void UnpackContext::skipBits_var(var_idx_t ir_len) const {
   std::vector args = { ir_slice0, ir_len };
-  code.add_call(origin, ir_slice, std::move(args), f_skipBits);
-}
-
-void UnpackContext::skipRef() const {
-  std::vector args = ir_slice;
-  std::vector dummy_loaded = code.create_tmp_var(TypeDataCell::create(), origin, "(loaded-cell)");
-  code.add_call(origin, {ir_slice0, dummy_loaded[0]}, std::move(args), lookup_function("slice.loadRef"));
-}
-
-void UnpackContext::skipMaybeRef() const {
-  code.add_call(origin, ir_slice, ir_slice, lookup_function("slice.skipMaybeRef"));
+  code.emplace_back(origin, Op::_Call, ir_slice, std::move(args), f_skipBits);
 }
 
 void UnpackContext::assertEndIfOption() const {
-  Op& if_assertEnd = code.add_if_else(origin, {option_assertEndAfterReading()});
+  Op& if_assertEnd = code.emplace_back(origin, Op::_If, std::vector{option_assertEndAfterReading});
   {
     code.push_set_cur(if_assertEnd.block0);
-    code.add_call(origin, {}, ir_slice, lookup_function("slice.assertEnd"));
+    Op& op_ends = code.emplace_back(origin, Op::_Call, std::vector<var_idx_t>{}, ir_slice, lookup_function("slice.assertEnd"));
+    op_ends.set_impure_flag();
     code.close_pop_cur(origin);
   }
   {
@@ -247,8 +212,9 @@ void UnpackContext::assertEndIfOption() const {
 }
 
 void UnpackContext::throwInvalidOpcode() const {
-  std::vector args_throw = { option_throwIfOpcodeDoesNotMatch() };
-  code.add_call(origin, {}, std::move(args_throw), lookup_function("__throw"));
+  std::vector args_throw = { option_throwIfOpcodeDoesNotMatch };
+  Op& op_throw = code.emplace_back(origin, Op::_Call, std::vector<var_idx_t>{}, std::move(args_throw), lookup_function("__throw"));
+  op_throw.set_impure_flag();
 }
 
 const LazyMatchOptions::MatchBlock* LazyMatchOptions::find_match_block(TypePtr variant) const {
@@ -264,11 +230,11 @@ void LazyMatchOptions::save_match_result_on_arm_end(CodeBlob& code, AnyV origin,
   if (!is_statement) {
     // if it's `match` expression (not statement), then every arm has a result, assigned to a whole `match` result
     ir_arm_result = transition_to_target_type(std::move(ir_arm_result), code, arm_block->block_expr_type, match_expr_type, origin);
-    code.add_let(origin, ir_match_expr_result, std::move(ir_arm_result));
+    code.emplace_back(origin, Op::_Let, ir_match_expr_result, std::move(ir_arm_result));
   } else if (add_return_to_all_arms) {
     // if it's `match` statement, even if an arm is an expression, it's void, actually
     // moreover, if it's the last statement in a function, add implicit "return" to all match cases to produce IFJMP
-    code.add_return(origin, {}, code.fun_ref);
+    code.emplace_back(origin, Op::_Return);
   }
 }
 
@@ -336,14 +302,14 @@ struct S_VariadicIntN final : ISerializer {
   void pack(const PackContext* ctx, CodeBlob& code, AnyV origin, std::vector<var_idx_t>&& rvect) override {
     FunctionPtr f_storeVarInt = lookup_function("builder.__storeVarInt");
     std::vector args = { ctx->ir_builder0, rvect[0], code.create_int(origin, n_bits, "(n-bits)"), code.create_int(origin, is_unsigned, "(is-unsigned)") };
-    code.add_call(origin, ctx->ir_builder, std::move(args), f_storeVarInt);
+    code.emplace_back(origin, Op::_Call, ctx->ir_builder, std::move(args), f_storeVarInt);
   }
 
   std::vector<var_idx_t> unpack(const UnpackContext* ctx, CodeBlob& code, AnyV origin) override {
     FunctionPtr f_loadVarInt = lookup_function("slice.__loadVarInt");
     std::vector args = { ctx->ir_slice0, code.create_int(origin, n_bits, "(n-bits)"), code.create_int(origin, is_unsigned, "(is-unsigned)") };
     std::vector result = code.create_tmp_var(TypeDataInt::create(), origin, "(loaded-varint)");
-    code.add_call(origin, {ctx->ir_slice0, result[0]}, std::move(args), f_loadVarInt);
+    code.emplace_back(origin, Op::_Call, std::vector{ctx->ir_slice0, result[0]}, std::move(args), f_loadVarInt);
     return result;
   }
 
@@ -370,7 +336,7 @@ struct S_BitsN final : ISerializer {
   void pack(const PackContext* ctx, CodeBlob& code, AnyV origin, std::vector<var_idx_t>&& rvect) override {
     tolk_assert(rvect.size() == 1);
 
-    Op& if_disabled_by_user = code.add_if_else(origin, {ctx->option_skipBitsNValidation()});
+    Op& if_disabled_by_user = code.emplace_back(origin, Op::_If, std::vector{ctx->option_skipBitsNValidation});
     {
       code.push_set_cur(if_disabled_by_user.block0);
       code.close_pop_cur(origin);
@@ -380,13 +346,15 @@ struct S_BitsN final : ISerializer {
       constexpr int EXCNO = 9;
 
       std::vector ir_counts = code.create_tmp_var(TypeDataTensor::create({TypeDataInt::create(), TypeDataInt::create()}), origin, "(slice-size)");
-      code.add_call(origin, ir_counts, rvect, lookup_function("slice.remainingBitsAndRefsCount"));
+      code.emplace_back(origin, Op::_Call, ir_counts, rvect, lookup_function("slice.remainingBitsAndRefsCount"));
       std::vector args_throwif = { code.create_int(origin, EXCNO, "(excno)"), ir_counts[1] };
-      code.add_call(origin, {}, std::move(args_throwif), lookup_function("__throw_if"));
+      Op& op_assert0 = code.emplace_back(origin, Op::_Call, std::vector<var_idx_t>{}, std::move(args_throwif), lookup_function("__throw_if"));
+      op_assert0.set_impure_flag();
       std::vector ir_eq_n = code.create_tmp_var(TypeDataInt::create(), origin, "(eq-n)");
-      code.add_call(origin, ir_eq_n, {ir_counts[0], code.create_int(origin, n_bits, "(n-bits)")}, lookup_function("_==_"));
+      code.emplace_back(origin, Op::_Call, ir_eq_n, std::vector{ir_counts[0], code.create_int(origin, n_bits, "(n-bits)")}, lookup_function("_==_"));
       std::vector args_throwifnot = { code.create_int(origin, EXCNO, "(excno)"), ir_eq_n[0] };
-      code.add_call(origin, {}, std::move(args_throwifnot), lookup_function("__throw_ifnot"));
+      Op& op_assertN = code.emplace_back(origin, Op::_Call, std::vector<var_idx_t>{}, std::move(args_throwifnot), lookup_function("__throw_ifnot"));
+      op_assertN.set_impure_flag();
       code.close_pop_cur(origin);
     }
 
@@ -397,7 +365,7 @@ struct S_BitsN final : ISerializer {
     FunctionPtr f_loadBits = lookup_function("slice.loadBits");
     std::vector args = { ctx->ir_slice0, code.create_int(origin, n_bits, "(loadW)") };
     std::vector ir_result = code.create_tmp_var(TypeDataSlice::create(), origin, "(loaded-slice)");
-    code.add_call(origin, {ctx->ir_slice0, ir_result[0]}, std::move(args), f_loadBits);
+    code.emplace_back(origin, Op::_Call, std::vector{ctx->ir_slice0, ir_result[0]}, std::move(args), f_loadBits);
     return ir_result;
   }
 
@@ -436,11 +404,18 @@ struct S_RawTVMcell final : ISerializer {
   }
 
   std::vector<var_idx_t> unpack(const UnpackContext* ctx, CodeBlob& code, AnyV origin) override {
-    return ctx->loadRef("(loaded-cell)");
+    FunctionPtr f_loadRef = lookup_function("slice.loadRef");
+    std::vector args = ctx->ir_slice;
+    std::vector ir_result = code.create_tmp_var(TypeDataCell::create(), origin, "(loaded-cell)");
+    code.emplace_back(origin, Op::_Call, std::vector{ctx->ir_slice0, ir_result[0]}, std::move(args), f_loadRef);
+    return ir_result;
   }
 
   void skip(const UnpackContext* ctx, CodeBlob& code, AnyV origin) override {
-    ctx->skipRef();
+    FunctionPtr f_loadRef = lookup_function("slice.loadRef");
+    std::vector args = ctx->ir_slice;
+    std::vector dummy_loaded = code.create_tmp_var(TypeDataCell::create(), origin, "(loaded-cell)");
+    code.emplace_back(origin, Op::_Call, std::vector{ctx->ir_slice0, dummy_loaded[0]}, std::move(args), f_loadRef);
   }
 
   PackSize estimate(const EstimateContext* ctx) override {
@@ -455,34 +430,20 @@ struct S_RawTVMcellOrNull final : ISerializer {
   }
 
   std::vector<var_idx_t> unpack(const UnpackContext* ctx, CodeBlob& code, AnyV origin) override {
-    return ctx->loadMaybeRef("(loaded-cell)");
+    FunctionPtr f_loadMaybeRef = lookup_function("slice.loadMaybeRef");
+    std::vector args = ctx->ir_slice;
+    std::vector ir_result = code.create_tmp_var(TypeDataCell::create(), origin, "(loaded-cell)");
+    code.emplace_back(origin, Op::_Call, std::vector{ctx->ir_slice0, ir_result[0]}, std::move(args), f_loadMaybeRef);
+    return ir_result;
   }
 
   void skip(const UnpackContext* ctx, CodeBlob& code, AnyV origin) override {
-    ctx->skipMaybeRef();
+    FunctionPtr f_skipMaybeRef = lookup_function("slice.skipMaybeRef");
+    code.emplace_back(origin, Op::_Call, ctx->ir_slice, ctx->ir_slice, f_skipMaybeRef);
   }
 
   PackSize estimate(const EstimateContext* ctx) override {
     return PackSize(1, 1, 0, 1);
-  }
-};
-
-struct S_String final : ISerializer {
-  void pack(const PackContext* ctx, CodeBlob& code, AnyV origin, std::vector<var_idx_t>&& rvect) override {
-    tolk_assert(rvect.size() == 1);
-    ctx->storeRef(rvect[0]);    // string is a TVM CELL (probably, snaked)
-  }
-
-  std::vector<var_idx_t> unpack(const UnpackContext* ctx, CodeBlob& code, AnyV origin) override {
-    return ctx->loadRef("(loaded-string)");
-  }
-
-  void skip(const UnpackContext* ctx, CodeBlob& code, AnyV origin) override {
-    ctx->skipRef();
-  }
-
-  PackSize estimate(const EstimateContext* ctx) override {
-    return PackSize(0, 0, 1, 1);
   }
 };
 
@@ -496,7 +457,7 @@ struct S_Coins final : ISerializer {
     FunctionPtr f_loadCoins = lookup_function("slice.loadCoins");
     std::vector args = ctx->ir_slice;
     std::vector ir_result = code.create_tmp_var(TypeDataInt::create(), origin, "(loaded-coins)");
-    code.add_call(origin, {ctx->ir_slice0, ir_result[0]}, std::move(args), f_loadCoins);
+    code.emplace_back(origin, Op::_Call, std::vector{ctx->ir_slice0, ir_result[0]}, std::move(args), f_loadCoins);
     return ir_result;
   }
 
@@ -519,7 +480,7 @@ struct S_AddressInt final : ISerializer {
   std::vector<var_idx_t> unpack(const UnpackContext* ctx, CodeBlob& code, AnyV origin) override {
     FunctionPtr f_loadAddress = lookup_function("slice.loadAddress");
     std::vector ir_address = code.create_tmp_var(TypeDataSlice::create(), origin, "(loaded-addr)");
-    code.add_call(origin, {ctx->ir_slice0, ir_address[0]}, ctx->ir_slice, f_loadAddress);
+    code.emplace_back(origin, Op::_Call, std::vector{ctx->ir_slice0, ir_address[0]}, ctx->ir_slice, f_loadAddress);
     return ir_address;
   }
 
@@ -540,13 +501,13 @@ struct S_AddressIntOrNull final : ISerializer {
     // `address?`, when null, is stored as '00' (addr_none), so `address?` is not TL/B (Maybe MsgAddressInt)
     tolk_assert(rvect.size() == 1);
     std::vector args = { ctx->ir_builder0, rvect[0] };
-    code.add_call(origin, ctx->ir_builder, std::move(args), lookup_function("builder.storeAddressOpt"));
+    code.emplace_back(origin, Op::_Call, ctx->ir_builder, std::move(args), lookup_function("builder.storeAddressOpt"));
   }
 
   std::vector<var_idx_t> unpack(const UnpackContext* ctx, CodeBlob& code, AnyV origin) override {
     FunctionPtr f_loadAddressOpt = lookup_function("slice.loadAddressOpt");
     std::vector ir_address_orN = code.create_tmp_var(TypeDataSlice::create(), origin, "(loaded-addr)");
-    code.add_call(origin, {ctx->ir_slice0, ir_address_orN[0]}, ctx->ir_slice, f_loadAddressOpt);
+    code.emplace_back(origin, Op::_Call, std::vector{ctx->ir_slice0, ir_address_orN[0]}, ctx->ir_slice, f_loadAddressOpt);
     return ir_address_orN;
   }
 
@@ -568,7 +529,7 @@ struct S_AddressAny final : ISerializer {
   std::vector<var_idx_t> unpack(const UnpackContext* ctx, CodeBlob& code, AnyV origin) override {
     FunctionPtr f_loadAddressAny = lookup_function("slice.loadAddressAny");
     std::vector ir_address_any = code.create_tmp_var(TypeDataSlice::create(), origin, "(loaded-addr)");
-    code.add_call(origin, {ctx->ir_slice0, ir_address_any[0]}, ctx->ir_slice, f_loadAddressAny);
+    code.emplace_back(origin, Op::_Call, std::vector{ctx->ir_slice0, ir_address_any[0]}, ctx->ir_slice, f_loadAddressAny);
     return ir_address_any;
   }
 
@@ -577,7 +538,7 @@ struct S_AddressAny final : ISerializer {
   }
 
   PackSize estimate(const EstimateContext* ctx) override {
-    return PackSize(2, 2 + 9 + 511);    // an extern address could be really large
+    return PackSize(2, 2 + 9 + 512);    // an extern address could be really large
   }
 };
 
@@ -589,8 +550,8 @@ struct S_RemainingBitsAndRefs final : ISerializer {
 
   std::vector<var_idx_t> unpack(const UnpackContext* ctx, CodeBlob& code, AnyV origin) override {
     std::vector ir_rem_slice = code.create_tmp_var(TypeDataSlice::create(), origin, "(remainder)");
-    code.add_let(origin, ir_rem_slice, ctx->ir_slice);
-    code.add_call(origin, ctx->ir_slice, {}, lookup_function("createEmptySlice"));
+    code.emplace_back(origin, Op::_Let, ir_rem_slice, ctx->ir_slice);
+    code.emplace_back(origin, Op::_Call, ctx->ir_slice, std::vector<var_idx_t>{}, lookup_function("createEmptySlice"));
     return ir_rem_slice;
   }
 
@@ -607,7 +568,7 @@ struct S_Builder final : ISerializer {
   void pack(const PackContext* ctx, CodeBlob& code, AnyV origin, std::vector<var_idx_t>&& rvect) override {
     tolk_assert(rvect.size() == 1);
     std::vector args = { ctx->ir_builder0, rvect[0] };
-    code.add_call(origin, ctx->ir_builder, std::move(args), lookup_function("builder.storeBuilder"));
+    code.emplace_back(origin, Op::_Call, ctx->ir_builder, std::move(args), lookup_function("builder.storeBuilder"));
   }
 
   std::vector<var_idx_t> unpack(const UnpackContext* ctx, CodeBlob& code, AnyV origin) override {
@@ -651,7 +612,7 @@ struct S_Null final : ISerializer {
 
   std::vector<var_idx_t> unpack(const UnpackContext* ctx, CodeBlob& code, AnyV origin) override {
     std::vector ir_null = code.create_tmp_var(TypeDataNullLiteral::create(), origin, "(null)");
-    code.add_call(origin, ir_null, {}, lookup_function("__null"));
+    code.emplace_back(origin, Op::_Call, ir_null, std::vector<var_idx_t>{}, lookup_function("__null"));
     return ir_null;
   }
 
@@ -691,7 +652,7 @@ struct S_Maybe final : ISerializer {
 
   void pack(const PackContext* ctx, CodeBlob& code, AnyV origin, std::vector<var_idx_t>&& rvect) override {
     std::vector ir_is_null = pre_compile_is_type(code, t_union, TypeDataNullLiteral::create(), rvect, origin, "(is-null)");
-    Op& if_op = code.add_if_else(origin, ir_is_null);
+    Op& if_op = code.emplace_back(origin, Op::_If, ir_is_null);
     {
       code.push_set_cur(if_op.block0);
       ctx->storeUint(code.create_int(origin, 0, "(maybeBit)"), 1);
@@ -709,20 +670,20 @@ struct S_Maybe final : ISerializer {
   std::vector<var_idx_t> unpack(const UnpackContext* ctx, CodeBlob& code, AnyV origin) override {
     std::vector ir_result = code.create_tmp_var(t_union, origin, "(loaded-maybe)");
     std::vector ir_not_null = { ctx->loadUint(1, "(maybeBit)") };
-    Op& if_op = code.add_if_else(origin, std::move(ir_not_null));
+    Op& if_op = code.emplace_back(origin, Op::_If, std::move(ir_not_null));
     {
       code.push_set_cur(if_op.block0);
       std::vector rvect_maybe = ctx->generate_unpack_any(t_union->or_null);
       rvect_maybe = transition_to_target_type(std::move(rvect_maybe), code, t_union->or_null, t_union, origin);
-      code.add_let(origin, ir_result, std::move(rvect_maybe));
+      code.emplace_back(origin, Op::_Let, ir_result, std::move(rvect_maybe));
       code.close_pop_cur(origin);
     }
     {
       code.push_set_cur(if_op.block1);
       std::vector rvect_null = code.create_tmp_var(TypeDataNullLiteral::create(), origin, "(maybe-null)");
-      code.add_call(origin, rvect_null, {}, lookup_function("__null"));
+      code.emplace_back(origin, Op::_Call, rvect_null, std::vector<var_idx_t>{}, lookup_function("__null"));
       rvect_null = transition_to_target_type(std::move(rvect_null), code, TypeDataNullLiteral::create(), t_union, origin);
-      code.add_let(origin, ir_result, std::move(rvect_null));
+      code.emplace_back(origin, Op::_Let, ir_result, std::move(rvect_null));
       code.close_pop_cur(origin);
     }
     return ir_result;
@@ -730,7 +691,7 @@ struct S_Maybe final : ISerializer {
 
   void skip(const UnpackContext* ctx, CodeBlob& code, AnyV origin) override {
     std::vector ir_not_null = { ctx->loadUint(1, "(maybeBit)") };
-    Op& if_op = code.add_if_else(origin, std::move(ir_not_null));
+    Op& if_op = code.emplace_back(origin, Op::_If, std::move(ir_not_null));
     {
       code.push_set_cur(if_op.block0);
       ctx->generate_skip_any(t_union->or_null);
@@ -761,7 +722,7 @@ struct S_Either final : ISerializer {
 
   void pack(const PackContext* ctx, CodeBlob& code, AnyV origin, std::vector<var_idx_t>&& rvect) override {
     std::vector ir_is_right = pre_compile_is_type(code, t_union, t_right, rvect, origin, "(is-right)");
-    Op& if_op = code.add_if_else(origin, ir_is_right);
+    Op& if_op = code.emplace_back(origin, Op::_If, ir_is_right);
     {
       code.push_set_cur(if_op.block0);
       ctx->storeUint(code.create_int(origin, 1, "(eitherBit)"), 1);
@@ -781,19 +742,19 @@ struct S_Either final : ISerializer {
   std::vector<var_idx_t> unpack(const UnpackContext* ctx, CodeBlob& code, AnyV origin) override {
     std::vector ir_result = code.create_tmp_var(t_union, origin, "(loaded-either)");
     std::vector ir_is_right = ctx->loadUint(1, "(eitherBit)");
-    Op& if_op = code.add_if_else(origin, std::move(ir_is_right));
+    Op& if_op = code.emplace_back(origin, Op::_If, std::move(ir_is_right));
     {
       code.push_set_cur(if_op.block0);
       std::vector rvect_right = ctx->generate_unpack_any(t_right);
       rvect_right = transition_to_target_type(std::move(rvect_right), code, t_right, t_union, origin);
-      code.add_let(origin, ir_result, std::move(rvect_right));
+      code.emplace_back(origin, Op::_Let, ir_result, std::move(rvect_right));
       code.close_pop_cur(origin);
     }
     {
       code.push_set_cur(if_op.block1);
       std::vector rvect_left = ctx->generate_unpack_any(t_left);
       rvect_left = transition_to_target_type(std::move(rvect_left), code, t_left, t_union, origin);
-      code.add_let(origin, ir_result, std::move(rvect_left));
+      code.emplace_back(origin, Op::_Let, ir_result, std::move(rvect_left));
       code.close_pop_cur(origin);
     }
     return ir_result;
@@ -809,7 +770,7 @@ struct S_Either final : ISerializer {
     tolk_assert(options.match_blocks.size() == 2);
     std::vector ir_result = code.create_tmp_var(options.match_expr_type, origin, "(match-expression)");
     std::vector ir_is_right = ctx->loadUint(1, "(eitherBit)");
-    Op& if_op = code.add_if_else(origin, std::move(ir_is_right));
+    Op& if_op = code.emplace_back(origin, Op::_If, std::move(ir_is_right));
     {
       code.push_set_cur(if_op.block0);
       const LazyMatchOptions::MatchBlock* m_block = options.find_match_block(t_right);
@@ -829,7 +790,7 @@ struct S_Either final : ISerializer {
 
   void skip(const UnpackContext* ctx, CodeBlob& code, AnyV origin) override {
     std::vector ir_is_right = ctx->loadUint(1, "(eitherBit)");
-    Op& if_op = code.add_if_else(origin, std::move(ir_is_right));
+    Op& if_op = code.emplace_back(origin, Op::_If, std::move(ir_is_right));
     {
       code.push_set_cur(if_op.block0);
       ctx->generate_skip_any(t_right);
@@ -862,7 +823,7 @@ struct S_MultipleConstructors final : ISerializer {
     for (int i = 0; i < t_union->size() - 1; ++i) {
       TypePtr variant = t_union->variants[i];
       std::vector ir_eq_ith = pre_compile_is_type(code, t_union, variant, rvect, origin, "(arm-cond-eq)");
-      Op& if_op = code.add_if_else(origin, std::move(ir_eq_ith));
+      Op& if_op = code.emplace_back(origin, Op::_If, std::move(ir_eq_ith));
       code.push_set_cur(if_op.block0);
       std::vector ith_rvect = transition_to_target_type(std::vector(rvect), code, t_union, variant, origin);
       ctx->storeUint(code.create_int(origin, opcodes[i].pack_prefix, "(ith-prefix)"), opcodes[i].prefix_len);
@@ -892,12 +853,12 @@ struct S_MultipleConstructors final : ISerializer {
     for (int i = 0; i < t_union->size(); ++i) {
       TypePtr variant = t_union->variants[i];
       std::vector args = { ctx->ir_slice0, code.create_int(origin, opcodes[i].pack_prefix, "(pack-prefix)"), code.create_int(origin, opcodes[i].prefix_len, "(prefix-len)") };
-      code.add_call(origin, {ctx->ir_slice0, ir_prefix_eq[0]}, std::move(args), f_tryStripPrefix);
-      Op& if_prefix_eq = code.add_if_else(origin, ir_prefix_eq);
+      code.emplace_back(origin, Op::_Call, std::vector{ctx->ir_slice0, ir_prefix_eq[0]}, std::move(args), f_tryStripPrefix);
+      Op& if_prefix_eq = code.emplace_back(origin, Op::_If, ir_prefix_eq);
       code.push_set_cur(if_prefix_eq.block0);
       std::vector ith_rvect = ctx->generate_unpack_any(variant, PrefixReadMode::DoNothingAlreadyLoaded);
       ith_rvect = transition_to_target_type(std::move(ith_rvect), code, variant, t_union, origin);
-      code.add_let(origin, ir_result, std::move(ith_rvect));
+      code.emplace_back(origin, Op::_Let, ir_result, std::move(ith_rvect));
       code.close_pop_cur(origin);
       code.push_set_cur(if_prefix_eq.block1);    // open ELSE
     }
@@ -932,22 +893,9 @@ struct S_MultipleConstructors final : ISerializer {
     for (int i = 0; i < t_union->size(); ++i) {
       StructData::PackOpcode opcode = opcodes[opcodes_order_mapping[i]];
       std::vector args = { ctx->ir_slice0, code.create_int(origin, opcode.pack_prefix, "(pack-prefix)"), code.create_int(origin, opcode.prefix_len, "(prefix-len)") };
-      code.add_call(origin, {ctx->ir_slice0, ir_prefix_eq[0]}, std::move(args), f_tryStripPrefix);
-      Op& if_op = code.add_if_else(origin, ir_prefix_eq);
+      code.emplace_back(origin, Op::_Call, std::vector{ctx->ir_slice0, ir_prefix_eq[0]}, std::move(args), f_tryStripPrefix);
+      Op& if_op = code.emplace_back(origin, Op::_If, ir_prefix_eq);
       code.push_set_cur(if_op.block0);
-      if (options.lazy_var_ref && options.match_blocks[i].arm_variant) {
-        TypePtr variant_ty = options.match_blocks[i].arm_variant;
-        int variant_width = variant_ty->get_width_on_stack();
-        int total_width = static_cast<int>(options.lazy_var_ref->ir_idx.size());
-        int value_start = total_width - 1 - variant_width;
-        std::vector ir_variant(options.lazy_var_ref->ir_idx.begin() + value_start, options.lazy_var_ref->ir_idx.begin() + value_start + variant_width);
-        code.add_debug_mark(DebugMarkSmartCast{
-          .local_ref = options.lazy_var_ref,
-          .smart_cast_type = variant_ty,
-          .ir_slots = std::move(ir_variant),
-        });
-        code.add_extra_mark_location(options.match_blocks[i].v_body->range);
-      }
       std::vector ith_result = pre_compile_expr(options.match_blocks[i].v_body, code);
       options.save_match_result_on_arm_end(code, origin, &options.match_blocks[i], std::move(ith_result), ir_result);
       code.close_pop_cur(origin);
@@ -974,8 +922,8 @@ struct S_MultipleConstructors final : ISerializer {
     for (int i = 0; i < t_union->size(); ++i) {
       TypePtr variant = t_union->variants[i];
       std::vector args = { ctx->ir_slice0, code.create_int(origin, opcodes[i].pack_prefix, "(pack-prefix)"), code.create_int(origin, opcodes[i].prefix_len, "(prefix-len)") };
-      code.add_call(origin, {ctx->ir_slice0, ir_prefix_eq[0]}, std::move(args), f_tryStripPrefix);
-      Op& if_prefix_eq = code.add_if_else(origin, ir_prefix_eq);
+      code.emplace_back(origin, Op::_Call, std::vector{ctx->ir_slice0, ir_prefix_eq[0]}, std::move(args), f_tryStripPrefix);
+      Op& if_prefix_eq = code.emplace_back(origin, Op::_If, ir_prefix_eq);
       code.push_set_cur(if_prefix_eq.block0);
       ctx->generate_skip_any(variant, PrefixReadMode::DoNothingAlreadyLoaded);
       code.close_pop_cur(origin);
@@ -990,19 +938,15 @@ struct S_MultipleConstructors final : ISerializer {
   }
 
   PackSize estimate(const EstimateContext* ctx) override {
-    PackSize variants_size = EstimateContext::sum(
-      PackSize(opcodes[0].prefix_len),
-      ctx->estimate_any(t_union->variants[0], PrefixEstimateMode::DoNothingAlreadyIncluded)
-    );
+    PackSize variants_size = ctx->estimate_any(t_union->variants[0], PrefixEstimateMode::DoNothingAlreadyIncluded);
+    PackSize prefix_size(opcodes[0].prefix_len);
 
     for (int i = 1; i < t_union->size(); ++i) {
-      variants_size = EstimateContext::minmax(variants_size, EstimateContext::sum(
-        PackSize(opcodes[i].prefix_len),
-        ctx->estimate_any(t_union->variants[i], PrefixEstimateMode::DoNothingAlreadyIncluded)
-      ));
+      variants_size = EstimateContext::minmax(variants_size, ctx->estimate_any(t_union->variants[i], PrefixEstimateMode::DoNothingAlreadyIncluded));
+      prefix_size = EstimateContext::minmax(prefix_size, PackSize(opcodes[i].prefix_len));
     }
 
-    return variants_size;
+    return EstimateContext::sum(variants_size, prefix_size);
   }
 };
 
@@ -1047,181 +991,6 @@ struct S_Tensor final : ISerializer {
       sum = EstimateContext::sum(sum, ctx->estimate_any(item));
     }
     return sum;
-  }
-};
-
-struct S_ShapedTuple final : ISerializer {
-  const TypeDataShapedTuple* t_shaped;
-
-  explicit S_ShapedTuple(const TypeDataShapedTuple* t_shaped)
-    : t_shaped(t_shaped) {
-  }
-
-  void pack(const PackContext* ctx, CodeBlob& code, AnyV origin, std::vector<var_idx_t>&& rvect) override {
-    for (int i = 0; i < t_shaped->size(); ++i) {
-      std::vector ir_ith_item = code.create_tmp_var(t_shaped->items[i], origin, "(ith-item)");
-      code.add_call(origin, ir_ith_item, {rvect[0], code.create_int(origin, i, "")}, lookup_function("array<T>.get"));
-      ctx->generate_pack_any(t_shaped->items[i], std::move(ir_ith_item));
-    }
-  }
-
-  std::vector<var_idx_t> unpack(const UnpackContext* ctx, CodeBlob& code, AnyV origin) override {
-    std::vector ir_result = code.create_tmp_var(t_shaped, origin, "(result-shaped)");
-    code.add_to_tuple(origin, ir_result, {});
-    for (int i = 0; i < t_shaped->size(); ++i) {
-      std::vector ir_ith_item = ctx->generate_unpack_any(t_shaped->items[i]);
-      std::vector args_push = std::move(ir_ith_item);
-      args_push.insert(args_push.begin(), ir_result.begin(), ir_result.end());
-      code.add_call(origin, ir_result, std::move(args_push), lookup_function("array<T>.push"));
-    }
-    return ir_result;
-  }
-
-  void skip(const UnpackContext* ctx, CodeBlob& code, AnyV origin) override {
-    for (TypePtr item : t_shaped->items) {
-      ctx->generate_skip_any(item);
-    }
-  }
-
-  PackSize estimate(const EstimateContext* ctx) override {
-    PackSize sum = PackSize(0);
-    for (TypePtr item : t_shaped->items) {
-      sum = EstimateContext::sum(sum, ctx->estimate_any(item));
-    }
-    return sum;
-  }
-};
-
-struct S_Array final : ISerializer {
-  TypePtr innerT;
-
-  explicit S_Array(TypePtr innerT)
-    : innerT(innerT) {
-  }
-
-  // an array is serialized as snake refs with in chunks, with N elems per cell:
-  // for example, `[1 2 3 4 5]` with N=2 is `[1 [2 3 [4 5]]]`;
-  // the compiler detects N to always fit one cell: for `int256` it's 3, for `int32` it's 31
-  int detect_chunk_size() const {
-    PackSize elem_size = EstimateContext().estimate_any(innerT);
-    int fits_in_bits = elem_size.max_bits == 0 ? 255 : 1022 / elem_size.max_bits;
-    int fits_in_refs = elem_size.max_refs == 0 ? 255 : 3 / elem_size.max_refs;
-    int chunk_size = std::min(fits_in_bits, fits_in_refs);
-    return std::max(1, chunk_size);
-  }
-  
-  void pack(const PackContext* ctx, CodeBlob& code, AnyV origin, std::vector<var_idx_t>&& rvect) override {
-    // var len = arr.size();
-    std::vector var_len = code.create_tmp_var(TypeDataInt::create(), origin, "(var-len)");
-    code.add_call(origin, var_len, rvect, lookup_function("array<T>.size"));
-    // var chunkSize = N;
-    std::vector var_chunkSize = code.create_tmp_var(TypeDataInt::create(), origin, "(var-chunkSize)");
-    code.add_int_const(origin, var_chunkSize, td::make_refint(detect_chunk_size()));
-    // var tail = null as cell?;
-    std::vector var_tail = code.create_tmp_var(TypeDataCell::create(), origin, "(var-tail)");
-    code.add_call(origin, var_tail, {}, lookup_function("__null"));
-    // var idx = len;
-    std::vector var_idx = code.create_tmp_var(TypeDataInt::create(), origin, "(var-idx)");
-    code.add_let(origin, var_idx, var_len);
-    // var nTotalChunks = len ^/ chunkSize;
-    std::vector var_nTotalChunks = code.create_tmp_var(TypeDataInt::create(), origin, "(var-nTotalChunks)");
-    code.add_call(origin, var_nTotalChunks, {var_len[0], var_chunkSize[0]}, lookup_function("_^/_"));
-    // repeat (nTotalChunks) {
-    Op& repeat_op = code.add_repeat_loop(origin, var_nTotalChunks);
-    code.push_set_cur(repeat_op.block0);
-    {
-      // var chunkB = beginCell().storeMaybeRef(tail);
-      std::vector var_chunkB = code.create_tmp_var(TypeDataBuilder::create(), origin, "(var-chunkB)");
-      code.add_call(origin, var_chunkB, {}, lookup_function("beginCell"));
-      code.add_call(origin, var_chunkB, {var_chunkB[0], var_tail[0]}, lookup_function("builder.storeMaybeRef"));
-      // var curChunkSize = min(idx, chunkSize);
-      std::vector var_curChunkSize = code.create_tmp_var(TypeDataInt::create(), origin, "(var-curChunkSize)");
-      code.add_call(origin, var_curChunkSize, {var_chunkSize[0], var_idx[0]}, lookup_function("min"));
-      // idx -= curChunkSize;
-      code.add_call(origin, var_idx, {var_idx[0], var_curChunkSize[0]}, lookup_function("_-_"));
-      // repeat (curChunkSize) {
-      Op& chunk_repeat_op = code.add_repeat_loop(origin, var_curChunkSize);
-      code.push_set_cur(chunk_repeat_op.block0);
-      {
-        // serialize<T>(chunkB, arr.get(idx));
-        std::vector ir_ith_elem = code.create_tmp_var(innerT, origin, "(ith-elem)");
-        code.add_call(origin, ir_ith_elem, {rvect[0], var_idx[0]}, lookup_function("array<T>.get"));
-        PackContext chunk_ctx(code, origin, var_chunkB, ctx->ir_options);
-        chunk_ctx.generate_pack_any(innerT, std::move(ir_ith_elem));
-        // idx += 1;
-        var_idx_t ir_one = code.create_int(origin, 1, "");
-        code.add_call(origin, var_idx, {var_idx[0], ir_one}, lookup_function("_+_"));
-      }
-      code.close_pop_cur(origin);
-      // tail = chunkB.endCell();
-      code.add_call(origin, var_tail, var_chunkB, lookup_function("builder.endCell"));
-      // idx -= curChunkSize;
-      code.add_call(origin, var_idx, {var_idx[0], var_curChunkSize[0]}, lookup_function("_-_"));
-    }
-    code.close_pop_cur(origin);
-    // array serialization: len + snake maybe ref
-    ctx->storeUint(var_len[0], 8);
-    ctx->storeMaybeRef(var_tail[0]);
-  }
-
-  std::vector<var_idx_t> unpack(const UnpackContext* ctx, CodeBlob& code, AnyV origin) override {
-    // var outArr = [] as array<T>;
-    std::vector var_outArr = code.create_tmp_var(TypeDataArray::create(innerT), origin, "(var-outArr)");
-    code.add_to_tuple(origin, var_outArr, {});
-    // val len = s.loadUint(8);
-    std::vector var_len = ctx->loadUint(8, "(var-len)");
-    // var head = s.loadMaybeRef();
-    std::vector var_head = ctx->loadMaybeRef("(var-head)");
-    // while (head != null) {
-    Op& while_op = code.add_while_loop(origin);
-    code.push_set_cur(while_op.block0);
-    std::vector ir_null = code.create_tmp_var(TypeDataNullLiteral::create(), origin, "(null-literal)");
-    code.add_call(origin, ir_null, {}, lookup_function("__null"));
-    std::vector ir_is_not_null = code.create_tmp_var(TypeDataBool::create(), origin, "(is-null)");
-    code.add_call(origin, ir_is_not_null, var_head, lookup_function("__isNull"));
-    code.add_call(origin, ir_is_not_null, ir_is_not_null, lookup_function("!b_"));
-    while_op.left = std::move(ir_is_not_null);
-    code.close_pop_cur(origin);
-    code.push_set_cur(while_op.block1);
-    {
-      // var s = head.beginParse();
-      std::vector var_s = code.create_tmp_var(TypeDataSlice::create(), origin, "(var-s)");
-      code.add_call(origin, var_s, var_head, lookup_function("cell.beginParse"));
-      UnpackContext chunk_ctx(code, origin, var_s, ctx->ir_options);
-      // head = s.loadMaybeRef();
-      code.add_let(origin, var_head, chunk_ctx.loadMaybeRef("(var-snakeTail)"));
-      // do { outArr.push(s.loadAny<T>()); } while (!s.isEmpty());
-      Op& until_op = code.add_until_loop(origin);
-      code.push_set_cur(until_op.block0);
-      {
-        std::vector ir_ith_elem = chunk_ctx.generate_unpack_any(innerT);
-        std::vector args_push = std::move(ir_ith_elem);
-        args_push.insert(args_push.begin(), var_outArr.begin(), var_outArr.end());
-        code.add_call(origin, var_outArr, std::move(args_push), lookup_function("array<T>.push"));
-      }
-      std::vector ir_isEmpty = code.create_tmp_var(TypeDataBool::create(), origin, "(is-empty)");
-      code.add_call(origin, ir_isEmpty, var_s, lookup_function("slice.isEmpty"));
-      until_op.left = std::move(ir_isEmpty);
-      code.close_pop_cur(origin);
-    }
-    code.close_pop_cur(origin);
-    // assert (outArr.size() == len) throw "cell underflow";
-    std::vector ir_size = code.create_tmp_var(TypeDataInt::create(), origin, "(arr-size)");
-    code.add_call(origin, ir_size, var_outArr, lookup_function("array<T>.size"));
-    std::vector ir_eq_len = code.create_tmp_var(TypeDataBool::create(), origin, "(size-eq-len)");
-    code.add_call(origin, ir_eq_len, {ir_size[0], var_len[0]}, lookup_function("_==_"));
-    std::vector args_throwifnot = { code.create_int(origin, 9, "(excno)"), ir_eq_len[0] };
-    code.add_call(origin, {}, std::move(args_throwifnot), lookup_function("__throw_ifnot"));
-    return var_outArr;
-  }
-
-  void skip(const UnpackContext* ctx, CodeBlob& code, AnyV origin) override {
-    ctx->skipBits(8);
-    ctx->skipMaybeRef();
-  }
-
-  PackSize estimate(const EstimateContext* ctx) override {
-    return PackSize(9, 9, 0, 1);
   }
 };
 
@@ -1281,11 +1050,11 @@ struct S_CustomStruct final : ISerializer {
     StructData::PackOpcode opcode = struct_ref->opcode;
     if (opcode.exists()) {    // it's `match` over a struct (makes sense for a struct with prefix and `else` branch)
       std::vector args = { ctx->ir_slice0, code.create_int(origin, opcode.pack_prefix, "(pack-prefix)"), code.create_int(origin, opcode.prefix_len, "(prefix-len)") };
-      code.add_call(origin, {ctx->ir_slice0, ir_prefix_eq[0]}, std::move(args), lookup_function("slice.tryStripPrefix"));
+      code.emplace_back(origin, Op::_Call, std::vector{ctx->ir_slice0, ir_prefix_eq[0]}, std::move(args), lookup_function("slice.tryStripPrefix"));
     } else {
-      code.add_let(origin, ir_prefix_eq, {code.create_int(origin, -1, "(true)")});
+      code.emplace_back(origin, Op::_Let, ir_prefix_eq, std::vector{code.create_int(origin, -1, "(true)")});
     }
-    Op& if_op = code.add_if_else(origin, ir_prefix_eq);
+    Op& if_op = code.emplace_back(origin, Op::_If, ir_prefix_eq);
     {
       code.push_set_cur(if_op.block0);
       std::vector when_result = pre_compile_expr(when_block->v_body, code);
@@ -1321,7 +1090,6 @@ struct S_CustomStruct final : ISerializer {
 
     if (struct_ref->opcode.exists() && ctx->get_prefix_mode() == PrefixEstimateMode::IncludePrefixOfStruct) {
       sum = EstimateContext::sum(sum, PackSize(struct_ref->opcode.prefix_len));
-      sum.skipping_is_dangerous = true;
     }
 
     for (StructFieldPtr field_ref : struct_ref->fields) {
@@ -1364,21 +1132,23 @@ struct S_IntegerEnum final : ISerializer {
       bool dont_check_min = intN != nullptr && intN->is_unsigned && min_value == 0;
       if (!dont_check_min) {    // LDU can't load < 0 
         std::vector ir_min_value = code.create_tmp_var(TypeDataInt::create(), origin, "(enum-min)");
-        code.add_int_const(origin, ir_min_value, min_value);
+        code.emplace_back(origin, Op::_IntConst, ir_min_value, min_value);
         std::vector ir_lt_min = code.create_tmp_var(TypeDataInt::create(), origin, "(enum-lt-min)");
-        code.add_call(origin, ir_lt_min, {ir_num[0], ir_min_value[0]}, lookup_function("_<_"));
+        code.emplace_back(origin, Op::_Call, ir_lt_min, std::vector{ir_num[0], ir_min_value[0]}, lookup_function("_<_"));
         std::vector args_throwif = { code.create_int(origin, 5, "(excno)"), ir_lt_min[0] };
-        code.add_call(origin, {}, std::move(args_throwif), lookup_function("__throw_if"));
+        Op& op_assert = code.emplace_back(origin, Op::_Call, std::vector<var_idx_t>{}, std::move(args_throwif), lookup_function("__throw_if"));
+        op_assert.set_impure_flag();
       }
       td::RefInt256 max_value = enum_ref->members.back()->computed_value;
       bool dont_check_max = intN != nullptr && intN->is_unsigned && max_value == (1ULL << intN->n_bits) - 1;
       if (!dont_check_max) {    // LDU can't load >= 1<<N
         std::vector ir_max_value = code.create_tmp_var(TypeDataInt::create(), origin, "(enum-max)");
-        code.add_int_const(origin, ir_max_value, max_value);
+        code.emplace_back(origin, Op::_IntConst, ir_max_value, max_value);
         std::vector ir_gt_max = code.create_tmp_var(TypeDataInt::create(), origin, "(enum-gt-ax)");
-        code.add_call(origin, ir_gt_max, {ir_num[0], ir_max_value[0]}, lookup_function("_>_"));
+        code.emplace_back(origin, Op::_Call, ir_gt_max, std::vector{ir_num[0], ir_max_value[0]}, lookup_function("_>_"));
         std::vector args_throwif = { code.create_int(origin, 5, "(excno)"), ir_gt_max[0] };
-        code.add_call(origin, {}, std::move(args_throwif), lookup_function("__throw_if"));
+        Op& op_assert = code.emplace_back(origin, Op::_Call, std::vector<var_idx_t>{}, std::move(args_throwif), lookup_function("__throw_if"));
+        op_assert.set_impure_flag();
       }
     } else {
       // okay, enum is not a sequence, just a set of values;
@@ -1386,13 +1156,14 @@ struct S_IntegerEnum final : ISerializer {
       var_idx_t ir_any_of = code.create_int(origin, 0, "(any-of-equals)");
       for (EnumMemberPtr member_ref : enum_ref->members) {
         std::vector ir_ith_value = code.create_tmp_var(TypeDataInt::create(), origin, "(enum-ith)");
-        code.add_int_const(origin, ir_ith_value, member_ref->computed_value);
+        code.emplace_back(origin, Op::_IntConst, ir_ith_value, member_ref->computed_value);
         std::vector ir_ith_eq = code.create_tmp_var(TypeDataInt::create(), origin, "(enum-ith-eq)");
-        code.add_call(origin, ir_ith_eq, {ir_num[0], ir_ith_value[0]}, lookup_function("_==_"));
-        code.add_call(origin, {ir_any_of}, {ir_any_of, ir_ith_eq[0]}, lookup_function("_|_"));
+        code.emplace_back(origin, Op::_Call, ir_ith_eq, std::vector{ir_num[0], ir_ith_value[0]}, lookup_function("_==_"));
+        code.emplace_back(origin, Op::_Call, std::vector{ir_any_of}, std::vector{ir_any_of, ir_ith_eq[0]}, lookup_function("_|_"));
       }
       std::vector args_throwifnot = { code.create_int(origin, 5, "(excno)"), ir_any_of };
-      code.add_call(origin, {}, std::move(args_throwifnot), lookup_function("__throw_ifnot"));
+      Op& op_assert = code.emplace_back(origin, Op::_Call, std::vector<var_idx_t>{}, std::move(args_throwifnot), lookup_function("__throw_ifnot"));
+      op_assert.set_impure_flag();
     }
     return ir_num;
   }
@@ -1415,19 +1186,21 @@ struct S_CustomReceiverForPackUnpack final : ISerializer {
     : receiver_type(receiver_type) {}
 
   void pack(const PackContext* ctx, CodeBlob& code, AnyV origin, std::vector<var_idx_t>&& rvect) override {
-    CustomPackUnpackF f = get_custom_pack_unpack_function(receiver_type);
-    tolk_assert(f.f_pack && f.f_pack->does_accept_self() && f.f_pack->inferred_return_type->get_width_on_stack() == 0);
+    FunctionPtr f_pack = nullptr, f_unpack = nullptr;
+    get_custom_pack_unpack_function(receiver_type, f_pack, f_unpack);
+    tolk_assert(f_pack && f_pack->does_accept_self() && f_pack->inferred_return_type->get_width_on_stack() == 0);
     std::vector vars_per_arg = { std::move(rvect), ctx->ir_builder };
-    std::vector ir_mutated_builder = gen_inline_fun_call_in_place(code, TypeDataBuilder::create(), origin, f.f_pack, nullptr, false, vars_per_arg);
-    code.add_let(origin, ctx->ir_builder, std::move(ir_mutated_builder));
+    std::vector ir_mutated_builder = gen_inline_fun_call_in_place(code, TypeDataBuilder::create(), origin, f_pack, nullptr, false, vars_per_arg);
+    code.emplace_back(origin, Op::_Let, ctx->ir_builder, std::move(ir_mutated_builder));
   }
 
   std::vector<var_idx_t> unpack(const UnpackContext* ctx, CodeBlob& code, AnyV origin) override {
-    CustomPackUnpackF f = get_custom_pack_unpack_function(receiver_type);
-    tolk_assert(f.f_unpack && f.f_unpack->inferred_return_type->get_width_on_stack() == receiver_type->get_width_on_stack());
+    FunctionPtr f_pack = nullptr, f_unpack = nullptr;
+    get_custom_pack_unpack_function(receiver_type, f_pack, f_unpack);
+    tolk_assert(f_unpack && f_unpack->inferred_return_type->get_width_on_stack() == receiver_type->get_width_on_stack());
     TypePtr ret_type = TypeDataTensor::create({TypeDataSlice::create(), receiver_type});
-    std::vector ir_slice_and_res = gen_inline_fun_call_in_place(code, ret_type, origin, f.f_unpack, nullptr, false, {ctx->ir_slice});
-    code.add_let(origin, ctx->ir_slice, {ir_slice_and_res.front()});
+    std::vector ir_slice_and_res = gen_inline_fun_call_in_place(code, ret_type, origin, f_unpack, nullptr, false, {ctx->ir_slice});
+    code.emplace_back(origin, Op::_Let, ctx->ir_slice, std::vector{ir_slice_and_res.front()});
     return std::vector(ir_slice_and_res.begin() + 1, ir_slice_and_res.end());
   }
 
@@ -1452,7 +1225,7 @@ struct S_CustomReceiverForPackUnpack final : ISerializer {
 //
 
 
-std::vector<PackOpcode> auto_generate_opcodes_for_union(TypePtr union_type, std::string& because_msg, bool& tree_auto_generated) {
+std::vector<PackOpcode> auto_generate_opcodes_for_union(TypePtr union_type, std::string& because_msg) {
   const TypeDataUnion* t_union = union_type->try_as<TypeDataUnion>();
   std::vector<PackOpcode> result;
   result.reserve(t_union->size());
@@ -1480,7 +1253,6 @@ std::vector<PackOpcode> auto_generate_opcodes_for_union(TypePtr union_type, std:
     for (TypePtr variant : t_union->variants) {
       result.push_back(variant->unwrap_alias()->try_as<TypeDataStruct>()->struct_ref->opcode);
     }
-    tree_auto_generated = false;
     return result;
   }
 
@@ -1494,6 +1266,7 @@ std::vector<PackOpcode> auto_generate_opcodes_for_union(TypePtr union_type, std:
     } else {
       because_msg = "because of mixing primitives and struct `" + last_struct_with_opcode->as_human_readable() + "` with serialization prefix\n""hint: extract primitives to single-field structs and provide prefixes";
     }
+    return result;
   }
 
   // okay, none of the opcodes are specified, generate a prefix tree;
@@ -1512,8 +1285,6 @@ std::vector<PackOpcode> auto_generate_opcodes_for_union(TypePtr union_type, std:
       result.emplace_back(cur_prefix++, prefix_len);
     }
   }
-
-  tree_auto_generated = true;
   return result;
 }
 
@@ -1555,7 +1326,7 @@ std::vector<var_idx_t> create_default_PackOptions(CodeBlob& code, AnyV origin) {
   std::vector ir_defaults = {
     code.create_int(origin, 0, "(zero)"),    // skipBitsNFieldsValidation
   };
-  code.add_let(origin, ir_options, std::move(ir_defaults));
+  code.emplace_back(origin, Op::_Let, ir_options, std::move(ir_defaults));  
   return ir_options;
 }
 
@@ -1569,7 +1340,7 @@ std::vector<var_idx_t> create_default_UnpackOptions(CodeBlob& code, AnyV origin)
     code.create_int(origin, -1, "(true)"),     // assertEndAfterReading
     code.create_int(origin, 63, "(excno)"),    // throwIfOpcodeDoesNotMatch
   };
-  code.add_let(origin, ir_options, std::move(ir_defaults));
+  code.emplace_back(origin, Op::_Let, ir_options, std::move(ir_defaults));  
   return ir_options;
 }
 
@@ -1607,9 +1378,6 @@ static std::unique_ptr<ISerializer> get_serializer_for_type(TypePtr any_type) {
   if (any_type == TypeDataSlice::create()) {
     return std::make_unique<S_Slice>();
   }
-  if (any_type == TypeDataString::create()) {
-    return std::make_unique<S_String>();
-  }
   if (any_type == TypeDataNullLiteral::create()) {
     return std::make_unique<S_Null>();
   }
@@ -1626,19 +1394,10 @@ static std::unique_ptr<ISerializer> get_serializer_for_type(TypePtr any_type) {
     }
     return std::make_unique<S_AddressAny>();
   }
-
   if (const auto* t_struct = any_type->try_as<TypeDataStruct>()) {
-    if (get_custom_pack_unpack_function(t_struct)) {
-      return std::make_unique<S_CustomReceiverForPackUnpack>(t_struct);
-    }
     return std::make_unique<S_CustomStruct>(t_struct->struct_ref);
   }
-
   if (const auto* t_enum = any_type->try_as<TypeDataEnum>()) {
-    if (get_custom_pack_unpack_function(t_enum)) {
-      return std::make_unique<S_CustomReceiverForPackUnpack>(t_enum);
-    }
-
     return std::make_unique<S_IntegerEnum>(t_enum->enum_ref);
   }
 
@@ -1668,8 +1427,7 @@ static std::unique_ptr<ISerializer> get_serializer_for_type(TypePtr any_type) {
     // compiler is able to generate serialization prefixes automatically;
     // and this type is valid, it was checked earlier
     std::string err_msg;
-    bool tree_auto_generated;
-    std::vector<PackOpcode> opcodes = auto_generate_opcodes_for_union(t_union, err_msg, tree_auto_generated);
+    std::vector<PackOpcode> opcodes = auto_generate_opcodes_for_union(t_union, err_msg);
     tolk_assert(err_msg.empty());
     return std::make_unique<S_MultipleConstructors>(t_union, std::move(opcodes));
   }
@@ -1678,19 +1436,13 @@ static std::unique_ptr<ISerializer> get_serializer_for_type(TypePtr any_type) {
     return std::make_unique<S_Tensor>(t_tensor);
   }
 
-  if (const auto* t_shaped = any_type->try_as<TypeDataShapedTuple>()) {
-    return std::make_unique<S_ShapedTuple>(t_shaped);
-  }
-
-  if (const auto* t_array = any_type->try_as<TypeDataArray>()) {
-    return std::make_unique<S_Array>(t_array->innerT);
-  }
-
   if (const auto* t_alias = any_type->try_as<TypeDataAlias>()) {
     if (t_alias->alias_ref->name == "RemainingBitsAndRefs") {
       return std::make_unique<S_RemainingBitsAndRefs>();
     }
-    if (get_custom_pack_unpack_function(t_alias)) {
+    FunctionPtr f_pack = nullptr, f_unpack = nullptr;
+    get_custom_pack_unpack_function(t_alias, f_pack, f_unpack);
+    if (f_pack || f_unpack) {
       return std::make_unique<S_CustomReceiverForPackUnpack>(t_alias);
     }
     return get_serializer_for_type(t_alias->underlying_type);
@@ -1742,9 +1494,6 @@ PackSize EstimateContext::estimate_any(TypePtr any_type, PrefixEstimateMode pref
   this->prefix_mode = prefix_mode;
   PackSize result = get_serializer_for_type(any_type)->estimate(this);
   this->prefix_mode = backup;
-  if (result.is_unpredictable_infinity()) {   // max_bits >= 9999 (may be 10000+ due to aggregation)
-    result.max_bits = std::max(9999, result.min_bits);    // always return a definite number
-  }
   return result;
 }
 

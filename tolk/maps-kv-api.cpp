@@ -107,8 +107,7 @@ static bool is_TValue_raw_slice(TypePtr TValue) {
 
 // `map<K, Cell<T>>` can emit SETREF instructions
 static bool is_TValue_cell_or_CellT(TypePtr TValue) {
-  return TValue->unwrap_alias() == TypeDataCell::create() || is_type_cellT(TValue->unwrap_alias())
-      || TValue->unwrap_alias() == TypeDataString::create();
+  return TValue->unwrap_alias() == TypeDataCell::create() || is_type_cellT(TValue->unwrap_alias());  
 }
 
 bool check_mapKV_TKey_is_valid(TypePtr TKey, std::string& because_msg) {
@@ -121,7 +120,7 @@ bool check_mapKV_TKey_is_valid(TypePtr TKey, std::string& because_msg) {
     because_msg = "because it does not specify keyLen for a dictionary\n""hint: use `address` if a key is an internal address\n""hint: use `bits128` and similar if a key represents fixed-width data";
     return false;
   }
-  if (!check_struct_can_be_packed_or_unpacked(TKey, false, &because_msg)) {
+  if (!check_struct_can_be_packed_or_unpacked(TKey, false, because_msg)) {
     because_msg = "because it can not be serialized to slice\n" + because_msg;
     return false;
   }
@@ -148,7 +147,7 @@ bool check_mapKV_TValue_is_valid(TypePtr TValue, std::string& because_msg) {
     return true;
   }
   // or something that can be packed to/from slice
-  if (!check_struct_can_be_packed_or_unpacked(TValue, false, &because_msg)) {
+  if (!check_struct_can_be_packed_or_unpacked(TValue, false, because_msg)) {
     because_msg = "because it can not be serialized\n" + because_msg;
     return false;
   }
@@ -227,11 +226,11 @@ public:
 
       if (exact_key != nullptr) {
         std::vector ir_builder = code.create_tmp_var(TypeDataBuilder::create(), origin, "(map-keyB)");
-        code.add_call(origin, ir_builder, {}, lookup_function("beginCell"));
+        code.emplace_back(origin, Op::_Call, ir_builder, std::vector<var_idx_t>{}, lookup_function("beginCell"));
         PackContext ctx(code, origin, ir_builder, create_default_PackOptions(code, origin));
         ctx.generate_pack_any(TKey, std::vector(*exact_key));
         std::vector ir_slice = code.create_tmp_var(TypeDataSlice::create(), origin, "(map-key)");
-        code.add_call(origin, ir_slice, ir_builder, lookup_function("builder.toSlice"));
+        code.emplace_back(origin, Op::_Call, ir_slice, ir_builder, lookup_function("builder.toSlice"));
         key_irv = ir_slice[0];
       }
     }
@@ -255,7 +254,7 @@ public:
 
       if (exact_value != nullptr) {
         std::vector ir_builder = code.create_tmp_var(TypeDataBuilder::create(), origin, "(valueB)");
-        code.add_call(origin, ir_builder, {}, lookup_function("beginCell"));
+        code.emplace_back(origin, Op::_Call, ir_builder, std::vector<var_idx_t>{}, lookup_function("beginCell"));
         PackContext ctx(code, origin, ir_builder, create_default_PackOptions(code, origin));
         ctx.generate_pack_any(TValue, std::vector(*exact_value));
         value_irv = ir_builder[0];
@@ -274,18 +273,18 @@ static std::vector<var_idx_t> construct_MapEntry_with_non_trivial_key(CodeBlob& 
   tolk_assert(ir_entry.size() == 3); // slice value, slice key, isFound
 
   std::vector ir_key = code.create_tmp_var(TKey, origin, "(entry-key)");
-  Op& if_found = code.add_if_else(origin, {ir_entry[2]});
+  Op& if_found = code.emplace_back(origin, Op::_If, std::vector{ir_entry[2]});
   {
     code.push_set_cur(if_found.block0);
     UnpackContext ctx(code, origin, std::vector(ir_entry.begin() + 1, ir_entry.begin() + 2), create_default_UnpackOptions(code, origin));
     std::vector ir_unpacked_key = ctx.generate_unpack_any(TKey);
-    code.add_let(origin, ir_key, std::move(ir_unpacked_key));
+    code.emplace_back(origin, Op::_Let, ir_key, std::move(ir_unpacked_key));
     code.close_pop_cur(origin);
   }
   {
     code.push_set_cur(if_found.block1);
     for (var_idx_t ith_null : ir_key) {
-      code.add_let(origin, {ith_null}, {ir_entry[1]});
+      code.emplace_back(origin, Op::_Let, std::vector{ith_null}, std::vector{ir_entry[1]});
     }
     code.close_pop_cur(origin);
   }
@@ -460,7 +459,7 @@ std::vector<var_idx_t> generate_mapKV_exists(FunctionPtr called_f, CodeBlob& cod
 
   std::vector ir_lookup = code.create_tmp_var(TypeDataTensor::create({TypeDataSlice::create(), TypeDataInt::create()}), origin, "(lookup)");
   std::vector dict_args = { kv.ir_key_kind(), kv.ir_value_kind(), kv.ir_key_val(), args[0][0], kv.ir_key_len() };
-  code.add_call(origin, ir_lookup, std::move(dict_args), lookup_function("__dict.get"));
+  code.emplace_back(origin, Op::_Call, ir_lookup, std::move(dict_args), lookup_function("__dict.get"));
 
   return {ir_lookup[1]};    // isFound from (sliceOrNull isFound)
 }
@@ -472,7 +471,7 @@ std::vector<var_idx_t> generate_mapKV_get(FunctionPtr called_f, CodeBlob& code, 
 
   std::vector ir_lookup = code.create_tmp_var(TypeDataTensor::create({TypeDataSlice::create(), TypeDataInt::create()}), origin, "(lookup)");
   std::vector dict_args = { kv.ir_key_kind(), kv.ir_value_kind(), kv.ir_key_val(), args[0][0], kv.ir_key_len() };
-  code.add_call(origin, ir_lookup, std::move(dict_args), lookup_function("__dict.get"));
+  code.emplace_back(origin, Op::_Call, ir_lookup, std::move(dict_args), lookup_function("__dict.get"));
 
   // in all functions where we return MapLookupResult:
   // on a stack we have (slice, found) - exactly the shape of MapLookupResult<TValue>;
@@ -490,10 +489,11 @@ std::vector<var_idx_t> generate_mapKV_mustGet(FunctionPtr called_f, CodeBlob& co
 
   std::vector ir_lookup = code.create_tmp_var(TypeDataTensor::create({TypeDataSlice::create(), TypeDataInt::create()}), origin, "(lookup)");
   std::vector dict_args = { kv.ir_key_kind(), kv.ir_value_kind(), kv.ir_key_val(), args[0][0], kv.ir_key_len() };
-  code.add_call(origin, ir_lookup, std::move(dict_args), lookup_function("__dict.get"));
+  code.emplace_back(origin, Op::_Call, ir_lookup, std::move(dict_args), lookup_function("__dict.get"));
 
   std::vector args_throwifnot = { args[2][0], ir_lookup[1] };
-  code.add_call(origin, {}, std::move(args_throwifnot), lookup_function("__throw_ifnot"));
+  Op& op_assert = code.emplace_back(origin, Op::_Call, std::vector<var_idx_t>{}, std::move(args_throwifnot), lookup_function("__throw_ifnot"));
+  op_assert.set_impure_flag();
   // later on, preceding `NULLSWAPIFNOT` will be removed if possible by a peephole optimization
 
   std::vector ir_slice(ir_lookup.begin(), ir_lookup.begin() + 1);
@@ -518,7 +518,7 @@ std::vector<var_idx_t> generate_mapKV_set(FunctionPtr called_f, CodeBlob& code, 
   DictKeyValue kv(code, origin, TKey, &args[1], TValue, &args[2], true);
 
   std::vector dict_args = { kv.ir_key_kind(), kv.ir_value_kind(), kv.ir_value_val(), kv.ir_key_val(), args[0][0], kv.ir_key_len() };
-  code.add_call(origin, args[0], std::move(dict_args), lookup_function("__dict.set"));
+  code.emplace_back(origin, Op::_Call, args[0], std::move(dict_args), lookup_function("__dict.set"));
 
   return args[0];   // return mutated map
 }
@@ -531,7 +531,7 @@ std::vector<var_idx_t> generate_mapKV_setGet(FunctionPtr called_f, CodeBlob& cod
 
   std::vector ir_map_and_lookup = code.create_tmp_var(TypeDataTensor::create({TypeDataCell::create(), TypeDataSlice::create(), TypeDataInt::create()}), origin, "(map-and-lookup)");
   std::vector dict_args = { kv.ir_key_kind(), kv.ir_value_kind(), kv.ir_value_val(), kv.ir_key_val(), args[0][0], kv.ir_key_len() };
-  code.add_call(origin, ir_map_and_lookup, std::move(dict_args), lookup_function("__dict.setGet"));
+  code.emplace_back(origin, Op::_Call, ir_map_and_lookup, std::move(dict_args), lookup_function("__dict.setGet"));
 
   return ir_map_and_lookup;    
 }
@@ -544,7 +544,7 @@ std::vector<var_idx_t> generate_mapKV_replace(FunctionPtr called_f, CodeBlob& co
 
   std::vector ir_map_and_was_added = code.create_tmp_var(TypeDataTensor::create({TypeDataCell::create(), TypeDataBool::create()}), origin, "(map-and-was-added)");
   std::vector dict_args = { kv.ir_key_kind(), kv.ir_value_kind(), kv.ir_value_val(), kv.ir_key_val(), args[0][0], kv.ir_key_len() };
-  code.add_call(origin, ir_map_and_was_added, std::move(dict_args), lookup_function("__dict.replace"));
+  code.emplace_back(origin, Op::_Call, ir_map_and_was_added, std::move(dict_args), lookup_function("__dict.replace"));
 
   return ir_map_and_was_added;
 }
@@ -557,7 +557,7 @@ std::vector<var_idx_t> generate_mapKV_replaceGet(FunctionPtr called_f, CodeBlob&
 
   std::vector ir_map_and_lookup = code.create_tmp_var(TypeDataTensor::create({TypeDataCell::create(), TypeDataSlice::create(), TypeDataInt::create()}), origin, "(map-and-lookup)");
   std::vector dict_args = { kv.ir_key_kind(), kv.ir_value_kind(), kv.ir_value_val(), kv.ir_key_val(), args[0][0], kv.ir_key_len() };
-  code.add_call(origin, ir_map_and_lookup, std::move(dict_args), lookup_function("__dict.replaceGet"));
+  code.emplace_back(origin, Op::_Call, ir_map_and_lookup, std::move(dict_args), lookup_function("__dict.replaceGet"));
 
   return ir_map_and_lookup;
 }
@@ -570,7 +570,7 @@ std::vector<var_idx_t> generate_mapKV_add(FunctionPtr called_f, CodeBlob& code, 
 
   std::vector ir_map_and_was_added = code.create_tmp_var(TypeDataTensor::create({TypeDataCell::create(), TypeDataBool::create()}), origin, "(map-and-was-added)");
   std::vector dict_args = { kv.ir_key_kind(), kv.ir_value_kind(), kv.ir_value_val(), kv.ir_key_val(), args[0][0], kv.ir_key_len() };
-  code.add_call(origin, ir_map_and_was_added, std::move(dict_args), lookup_function("__dict.add"));
+  code.emplace_back(origin, Op::_Call, ir_map_and_was_added, std::move(dict_args), lookup_function("__dict.add"));
 
   return ir_map_and_was_added;
 }
@@ -583,7 +583,7 @@ std::vector<var_idx_t> generate_mapKV_addGet(FunctionPtr called_f, CodeBlob& cod
 
   std::vector ir_map_and_lookup = code.create_tmp_var(TypeDataTensor::create({TypeDataCell::create(), TypeDataSlice::create(), TypeDataInt::create()}), origin, "(lookup)");
   std::vector dict_args = { kv.ir_key_kind(), kv.ir_value_kind(), kv.ir_value_val(), kv.ir_key_val(), args[0][0], kv.ir_key_len() };
-  code.add_call(origin, ir_map_and_lookup, std::move(dict_args), lookup_function("__dict.addGet"));
+  code.emplace_back(origin, Op::_Call, ir_map_and_lookup, std::move(dict_args), lookup_function("__dict.addGet"));
 
   return ir_map_and_lookup;
 }
@@ -595,7 +595,7 @@ std::vector<var_idx_t> generate_mapKV_del(FunctionPtr called_f, CodeBlob& code, 
 
   std::vector ir_map_and_was_deleted = code.create_tmp_var(TypeDataTensor::create({TypeDataCell::create(), TypeDataBool::create()}), origin, "(map-and-was-added)");
   std::vector dict_args = { kv.ir_key_kind(), kv.ir_value_kind(), kv.ir_key_val(), args[0][0], kv.ir_key_len() };
-  code.add_call(origin, ir_map_and_was_deleted, std::move(dict_args), lookup_function("__dict.del"));
+  code.emplace_back(origin, Op::_Call, ir_map_and_was_deleted, std::move(dict_args), lookup_function("__dict.del"));
 
   return ir_map_and_was_deleted;
 }
@@ -607,7 +607,7 @@ std::vector<var_idx_t> generate_mapKV_delGet(FunctionPtr called_f, CodeBlob& cod
 
   std::vector ir_map_and_lookup = code.create_tmp_var(TypeDataTensor::create({TypeDataCell::create(), TypeDataSlice::create(), TypeDataInt::create()}), origin, "(lookup)");
   std::vector dict_args = { kv.ir_key_kind(), kv.ir_value_kind(), kv.ir_key_val(), args[0][0], kv.ir_key_len() };
-  code.add_call(origin, ir_map_and_lookup, std::move(dict_args), lookup_function("__dict.delGet"));
+  code.emplace_back(origin, Op::_Call, ir_map_and_lookup, std::move(dict_args), lookup_function("__dict.delGet"));
 
   return ir_map_and_lookup;
 }
@@ -620,7 +620,7 @@ std::vector<var_idx_t> generate_mapKV_findFirst(FunctionPtr called_f, CodeBlob& 
   // on a stack (ir_entry) we will have: either (x k −1) or (null null 0)
   std::vector ir_entry = create_ir_MapEntry(code, origin);
   std::vector dict_args = { kv.ir_key_kind(), kv.ir_value_kind(), args[0][0], kv.ir_key_len() };
-  code.add_call(origin, ir_entry, std::move(dict_args), lookup_function("__dict.getMin"));
+  code.emplace_back(origin, Op::_Call, ir_entry, std::move(dict_args), lookup_function("__dict.getMin"));
 
   return finalize_ir_MapEntry(code, origin, std::move(ir_entry), TKey);
 }
@@ -632,7 +632,7 @@ std::vector<var_idx_t> generate_mapKV_findLast(FunctionPtr called_f, CodeBlob& c
   
   std::vector ir_entry = create_ir_MapEntry(code, origin);
   std::vector dict_args = { kv.ir_key_kind(), kv.ir_value_kind(), args[0][0], kv.ir_key_len() };
-  code.add_call(origin, ir_entry, std::move(dict_args), lookup_function("__dict.getMax"));
+  code.emplace_back(origin, Op::_Call, ir_entry, std::move(dict_args), lookup_function("__dict.getMax"));
 
   return finalize_ir_MapEntry(code, origin, std::move(ir_entry), TKey);
 }
@@ -644,7 +644,7 @@ std::vector<var_idx_t> generate_mapKV_findKeyGreater(FunctionPtr called_f, CodeB
   
   std::vector ir_entry = create_ir_MapEntry(code, origin);
   std::vector dict_args = { kv.ir_key_kind(), kv.ir_value_kind(), kv.ir_key_val(), args[0][0], kv.ir_key_len() };
-  code.add_call(origin, ir_entry, std::move(dict_args), lookup_function("__dict.getNext"));
+  code.emplace_back(origin, Op::_Call, ir_entry, std::move(dict_args), lookup_function("__dict.getNext"));
 
   return finalize_ir_MapEntry(code, origin, std::move(ir_entry), TKey);
 }
@@ -656,7 +656,7 @@ std::vector<var_idx_t> generate_mapKV_findKeyGreaterOrEqual(FunctionPtr called_f
   
   std::vector ir_entry = create_ir_MapEntry(code, origin);
   std::vector dict_args = { kv.ir_key_kind(), kv.ir_value_kind(), kv.ir_key_val(), args[0][0], kv.ir_key_len() };
-  code.add_call(origin, ir_entry, std::move(dict_args), lookup_function("__dict.getNextEq"));
+  code.emplace_back(origin, Op::_Call, ir_entry, std::move(dict_args), lookup_function("__dict.getNextEq"));
 
   return finalize_ir_MapEntry(code, origin, std::move(ir_entry), TKey);
 }
@@ -668,7 +668,7 @@ std::vector<var_idx_t> generate_mapKV_findKeyLess(FunctionPtr called_f, CodeBlob
   
   std::vector ir_entry = create_ir_MapEntry(code, origin);
   std::vector dict_args = { kv.ir_key_kind(), kv.ir_value_kind(), kv.ir_key_val(), args[0][0], kv.ir_key_len() };
-  code.add_call(origin, ir_entry, std::move(dict_args), lookup_function("__dict.getPrev"));
+  code.emplace_back(origin, Op::_Call, ir_entry, std::move(dict_args), lookup_function("__dict.getPrev"));
 
   return finalize_ir_MapEntry(code, origin, std::move(ir_entry), TKey);
 }
@@ -680,7 +680,7 @@ std::vector<var_idx_t> generate_mapKV_findKeyLessOrEqual(FunctionPtr called_f, C
   
   std::vector ir_entry = create_ir_MapEntry(code, origin);
   std::vector dict_args = { kv.ir_key_kind(), kv.ir_value_kind(), kv.ir_key_val(), args[0][0], kv.ir_key_len() };
-  code.add_call(origin, ir_entry, std::move(dict_args), lookup_function("__dict.getPrevEq"));
+  code.emplace_back(origin, Op::_Call, ir_entry, std::move(dict_args), lookup_function("__dict.getPrevEq"));
 
   return finalize_ir_MapEntry(code, origin, std::move(ir_entry), TKey);
 }
@@ -693,7 +693,7 @@ std::vector<var_idx_t> generate_mapKV_iterateNext(FunctionPtr called_f, CodeBlob
   
   std::vector ir_entry = create_ir_MapEntry(code, origin);
   std::vector dict_args = { kv.ir_key_kind(), kv.ir_value_kind(), kv.ir_key_val(), args[0][0], kv.ir_key_len() };
-  code.add_call(origin, ir_entry, std::move(dict_args), lookup_function("__dict.getNext"));
+  code.emplace_back(origin, Op::_Call, ir_entry, std::move(dict_args), lookup_function("__dict.getNext"));
 
   return finalize_ir_MapEntry(code, origin, std::move(ir_entry), TKey);
 }
@@ -706,7 +706,7 @@ std::vector<var_idx_t> generate_mapKV_iteratePrev(FunctionPtr called_f, CodeBlob
   
   std::vector ir_entry = create_ir_MapEntry(code, origin);
   std::vector dict_args = { kv.ir_key_kind(), kv.ir_value_kind(), kv.ir_key_val(), args[0][0], kv.ir_key_len() };
-  code.add_call(origin, ir_entry, std::move(dict_args), lookup_function("__dict.getPrev"));
+  code.emplace_back(origin, Op::_Call, ir_entry, std::move(dict_args), lookup_function("__dict.getPrev"));
 
   return finalize_ir_MapEntry(code, origin, std::move(ir_entry), TKey);
 }
