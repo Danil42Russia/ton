@@ -15,7 +15,7 @@
     along with TON Blockchain Library.  If not, see <http://www.gnu.org/licenses/>.
 */
 #include "lexer.h"
-#include <cassert>
+#include "compilation-errors.h"
 #include <cstdint>
 #include <cstring>
 
@@ -74,7 +74,7 @@ public:
     }
 
 #ifdef TOLK_DEBUG
-    assert(!cur->val);
+    tolk_assert(!cur->val);
 #endif
     cur->val = val;
   }
@@ -152,6 +152,32 @@ struct ChunkInlineComment final : ChunkLexerBase {
   }
 };
 
+// A doc comment, starting from '///' (later allowed only at the top-level, like annotations).
+struct ChunkDocComment final : ChunkLexerBase {
+  bool parse(Lexer* lex) const override {
+    lex->skip_chars(3);
+    if (lex->char_at() == '/') {    // if `////` it's a regular inline comment
+      lex->skip_line();
+      return true;
+    }
+    if (lex->char_at() == ' ') {
+      lex->skip_chars(1);
+    }
+    const char* str_begin = lex->c_str();
+    while (!lex->is_eof() && lex->char_at() != '\n' && lex->char_at() != '\r') {
+      lex->skip_chars(1);
+    }
+
+    std::string_view str_val(str_begin, lex->c_str() - str_begin);  // between '/// ' and '\n'
+    lex->add_token(tok_doc_comment, str_val);
+    while (lex->char_at() == '\n' || lex->char_at() == '\r') {
+      lex->skip_chars(1);
+    }
+
+    return true;
+  }
+};
+
 // A multiline comment, starting from '/*'
 // Note, that nested comments are not supported.
 struct ChunkMultilineComment final : ChunkLexerBase {
@@ -168,22 +194,36 @@ struct ChunkMultilineComment final : ChunkLexerBase {
 };
 
 // A string, starting from "
-// Note, that there are no escape symbols inside: the purpose of strings in Tolk just doesn't need it.
 // In FunC, a string might have ended with a modifier like `"..."c`
-// It's not valid in Tolk, valid is `stringCrc32("...")`
+// It's not valid in Tolk, valid is `"...".crc32()` (just methods for `string`)
 struct ChunkString final : ChunkLexerBase {
   bool parse(Lexer* lex) const override {
     const char* str_begin = lex->c_str();
     lex->skip_chars(1);
-    while (!lex->is_eof() && lex->char_at() != '"' && lex->char_at() != '\n') {
-      lex->skip_chars(1);
+    bool end_found = false;
+    while (!lex->is_eof() && !end_found) {
+      switch (lex->char_at()) {
+        case '"':
+          lex->skip_chars(1);
+          end_found = true;
+          break;
+        case '\\':
+          lex->skip_chars(2); // will be unescaped when constructing AST
+          break;
+        case '\0':
+          lex->error("NUL byte inside string literal");
+        case '\n':
+        case '\r':
+          lex->error("string pasts end of line");
+        default:
+          lex->skip_chars(1);
+      }
     }
-    if (lex->char_at() != '"') {
-      lex->error("string extends past end of line");
+    if (!end_found) {
+      lex->error("string pasts end of line");
     }
 
-    std::string_view str_val(str_begin + 1, lex->c_str() - str_begin - 1);
-    lex->skip_chars(1);
+    std::string_view str_val(str_begin, lex->c_str() - str_begin);    // with surrounding quotes
     lex->add_token(tok_string_const, str_val);
 
     return true;
@@ -196,30 +236,42 @@ struct ChunkMultilineString final : ChunkLexerBase {
   bool parse(Lexer* lex) const override {
     const char* str_begin = lex->c_str();
     lex->skip_chars(3);
-    while (!lex->is_eof()) {
-      if (lex->char_at() == '"' && lex->char_at(1) == '"' && lex->char_at(2) == '"') {
-        break;
+    bool end_found = false;
+    while (!lex->is_eof() && !end_found) {
+      switch (lex->char_at()) {
+        case '"':
+          lex->skip_chars(1);
+          if (lex->char_at() == '"' && lex->char_at(1) == '"') {
+            lex->skip_chars(2);
+            end_found = true;
+          }
+          break;
+        case '\\':
+          lex->skip_chars(2); // will be unescaped when constructing AST
+          break;
+        case '\0':
+          lex->error("NUL byte inside string literal");
+        default:
+          lex->skip_chars(1);
       }
-      lex->skip_chars(1);
     }
-    if (lex->is_eof()) {
-      lex->error("string extends past end of file");
+    if (!end_found) {
+      lex->error("string pasts past end of file");
     }
 
-    std::string_view str_val(str_begin + 3, lex->c_str() - str_begin - 3);
-    lex->skip_chars(3);
+    std::string_view str_val(str_begin, lex->c_str() - str_begin);    // with surrounding quotes
     lex->add_token(tok_string_const, str_val);
     return true;
   }
 };
 
 // An annotation for a function (in the future, for vars also):
-// @inline and others
+// @inline, @test.tags and others
 struct ChunkAnnotation final : ChunkLexerBase {
   bool parse(Lexer* lex) const override {
     const char* str_begin = lex->c_str();
     lex->skip_chars(1);
-    while (std::isalnum(lex->char_at()) || lex->char_at() == '_') {
+    while (std::isalnum(lex->char_at()) || lex->char_at() == '_' || lex->char_at() == '.') {
       lex->skip_chars(1);
     }
 
@@ -361,7 +413,6 @@ struct ChunkIdentifierOrKeyword final : ChunkLexerBase {
         if (str == "const") return tok_const;
         if (str == "false") return tok_false;
         if (str == "match") return tok_match;
-        if (str == "redef") return tok_redef;
         if (str == "while") return tok_while;
         if (str == "break") return tok_break;
         if (str == "throw") return tok_throw;
@@ -423,9 +474,6 @@ struct ChunkIdentifierInBackticks final : ChunkLexerBase {
     const char* str_begin = lex->c_str();
     lex->skip_chars(1);
     while (!lex->is_eof() && lex->char_at() != '`' && lex->char_at() != '\n') {
-      if (std::isspace(lex->char_at())) {
-        lex->error("an identifier can't have a space in its name (even inside backticks)");
-      }
       lex->skip_chars(1);
     }
     if (lex->char_at() != '`') {
@@ -458,7 +506,7 @@ struct TolkLanguageGrammar {
       case tok_semver:
         return ChunkSpecialParsing::parse_semver(lex);
       default:
-        assert(false);
+        tolk_assert(false);
         return false;
     }
   }
@@ -470,6 +518,7 @@ struct TolkLanguageGrammar {
   static void init() {
     trie.add_prefix("//", singleton<ChunkInlineComment>());
     trie.add_prefix("/*", singleton<ChunkMultilineComment>());
+    trie.add_prefix("///", singleton<ChunkDocComment>());
     trie.add_prefix(R"(")", singleton<ChunkString>());
     trie.add_prefix(R"(""")", singleton<ChunkMultilineString>());
     trie.add_prefix("@", singleton<ChunkAnnotation>());
@@ -528,6 +577,7 @@ struct TolkLanguageGrammar {
     register_token("=>", 2, tok_double_arrow);
     register_token("++", 2, tok_double_plus);
     register_token("--", 2, tok_double_minus);
+    register_token("??", 2, tok_double_question);
     register_token("<=>", 3, tok_spaceship);
     register_token("~>>", 3, tok_rshiftR);
     register_token("^>>", 3, tok_rshiftC);
@@ -552,12 +602,11 @@ LexingTrie TolkLanguageGrammar::trie;
 // (`start`, `cur` and `end`, as well as every Token str_val, points inside file->text).
 //
 
-Lexer::Lexer(const SrcFile* file)
-  : file(file)
+Lexer::Lexer(SrcFilePtr file)
+  : file_id(file->file_id)
   , p_start(file->text.data())
   , p_end(p_start + file->text.size())
-  , p_next(p_start)
-  , location(file) {
+  , p_next(p_start) {
   next();
 }
 
@@ -575,7 +624,7 @@ void Lexer::next() {
 }
 
 void Lexer::next_special(TokenType parse_next_as, const char* str_expected) {
-  assert(cur_token_idx == last_token_idx);
+  tolk_assert(cur_token_idx == last_token_idx);
   skip_spaces();
   update_location();
   if (!TolkLanguageGrammar::parse_next_chunk_special(this, parse_next_as)) {
@@ -585,46 +634,37 @@ void Lexer::next_special(TokenType parse_next_as, const char* str_expected) {
 }
 
 Lexer::SavedPositionForLookahead Lexer::save_parsing_position() const {
-  return {p_next, cur_token_idx, cur_token, location};
+  return {p_next, cur_token_idx,  cur_token_offset, cur_token};
 }
 
 void Lexer::restore_position(SavedPositionForLookahead saved) {
   p_next = saved.p_next;
   cur_token_idx = last_token_idx = saved.cur_token_idx;
+  cur_token_offset = saved.cur_token_offset;
   cur_token = saved.cur_token;
-  location = saved.loc;
 }
 
 void Lexer::hack_replace_rshift_with_one_triangle() {
   // overcome the `>>` problem when parsing generics, leave only `>` here, see comments at usage
-  assert(cur_token.type == tok_rshift);
+  tolk_assert(cur_token.type == tok_rshift);
   cur_token = Token(tok_gt, ">");
+  cur_token_offset++;
 }
 
 void Lexer::error(const std::string& err_msg) const {
-  throw ParseError(cur_location(), err_msg);
+  err("{}", err_msg).fire(cur_range());
 }
 
 void Lexer::unexpected(const char* str_expected) const {
-  throw ParseError(cur_location(), "expected " + std::string(str_expected) + ", got `" + std::string(cur_str()) + "`");
+  if (cur_token.type == tok_doc_comment) {
+    err("doc comments '///' are allowed only at the top-level; use '//' comments here").fire(SrcRange::span(cur_range(), 3));
+  } else {
+    err("expected {}, got `{}`", str_expected, cur_str()).fire(cur_range());
+  }
 }
 
 void lexer_init() {
   TolkLanguageGrammar::init();
-}
-
-// todo #ifdef TOLK_PROFILING
-// As told above, `next()` produces tokens on demand, while AST is being generated.
-// Hence, it's difficult to measure Lexer performance separately.
-// This function can be called just to tick Lexer performance, it just scans all input files.
-// There is no sense to use it in production, but when refactoring and optimizing Lexer, it's useful.
-void lexer_measure_performance(const AllRegisteredSrcFiles& files_to_just_parse) {
-  for (const SrcFile* file : files_to_just_parse) {
-    Lexer lex(file);
-    while (!lex.is_eof()) {
-      lex.next();
-    }
-  }
 }
 
 }  // namespace tolk

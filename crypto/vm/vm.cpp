@@ -16,15 +16,16 @@
 
     Copyright 2017-2020 Telegram Systems LLP
 */
-#include "vm/dispatch.h"
+#include <sodium.h>
+
 #include "vm/continuation.h"
 #include "vm/dict.h"
+#include "vm/dispatch.h"
 #include "vm/log.h"
 #include "vm/vm.h"
+
 #include "cp0.h"
 #include "memo.h"
-
-#include <sodium.h>
 
 namespace vm {
 
@@ -380,7 +381,10 @@ Ref<OrdCont> VmState::extract_cc(int save_cr, int stack_copy, int cc_args) {
   return cc;
 }
 
-int VmState::throw_exception(int excno) {
+int VmState::throw_exception(int excno, bool add_vm_log) {
+  if (add_vm_log) {   // it's true for THROW / THROWIFNOT / etc. (exceptions from contract's code)
+    VM_LOG(this) << "handling exception code " << excno << ": " << "custom THROW";
+  }
   Stack& stack_ref = get_stack();
   stack_ref.clear();
   stack_ref.push_smallint(0);
@@ -391,6 +395,7 @@ int VmState::throw_exception(int excno) {
 }
 
 int VmState::throw_exception(int excno, StackEntry&& arg) {
+  VM_LOG(this) << "handling exception code " << excno << ": " << "custom THROW";
   Stack& stack_ref = get_stack();
   stack_ref.clear();
   stack_ref.push(std::move(arg));
@@ -450,9 +455,12 @@ int VmState::step() {
   }
   ++steps;
   if (code->size()) {
-    VM_LOG_MASK(this, vm::VmLog::ExecLocation) << "code cell hash: " << code->get_base_cell()->get_hash().to_hex() << " offset: " << code->cur_pos();
+    VM_LOG_MASK(this, vm::VmLog::ExecLocation)
+        << "code cell hash: " << code->get_base_cell()->get_hash().to_hex() << " offset: " << code->cur_pos();
     return dispatch->dispatch(this, code.write());
   } else if (code->size_refs()) {
+    VM_LOG_MASK(this, vm::VmLog::ExecLocation)
+        << "code cell hash: " << code->get_base_cell()->get_hash().to_hex() << " offset: " << code->cur_pos();
     VM_LOG(this) << "execute implicit JMPREF";
     auto ref_cell = code->prefetch_ref();
     VM_LOG_MASK(this, vm::VmLog::ExecLocation) << "code cell hash: " << ref_cell->get_hash().to_hex() << " offset: 0";
@@ -460,45 +468,109 @@ int VmState::step() {
     Ref<Continuation> cont = Ref<OrdCont>{true, load_cell_slice_ref(std::move(ref_cell)), get_cp()};
     return jump(std::move(cont));
   } else {
+    VM_LOG_MASK(this, vm::VmLog::ExecLocation)
+        << "code cell hash: " << code->get_base_cell()->get_hash().to_hex() << " offset: " << code->cur_pos();
     VM_LOG(this) << "execute implicit RET";
     consume_gas_chk(implicit_ret_gas_price);
     return ret();
   }
 }
 
+td::optional<int> VmState::debug_step() {
+  try {
+    if (need_restore_parent) {
+      restore_parent_vm(~exit_code);
+      need_restore_parent = false;
+    }
+    int res_inner = run_step();
+    if (!res_inner) {
+      return {};
+    }
+  } catch (VmNoGas &vmoog) {
+    ++steps;
+    VM_LOG(this) << "unhandled out-of-gas exception: gas consumed=" << gas.gas_consumed()
+                  << ", limit=" << gas.gas_limit;
+    get_stack().clear();
+    get_stack().push_smallint(gas.gas_consumed());
+    exit_code = vmoog.get_errno();  // no ~ for unhandled exceptions (to make their faking impossible)
+  } catch (...) {
+    ++steps;
+    VM_LOG(this) << "unhandled exception during debug step";
+    exit_code = static_cast<int>(Excno::fatal);
+  }
+
+  if (parent) {
+    // if there is a parent VM for current VM, return nullopt to continue execution of the code after RUNVM
+    // at the next step, we will restore parent VM and continue execution.
+    need_restore_parent = true;
+    return {};
+  }
+
+  return exit_code;
+}
+
+/**
+ * Returns exit code of the execution of the whole code or the last instruction.
+ */
+int VmState::get_exit_code() const {
+  return exit_code;
+}
+
+/**
+ * Executes single instruction
+ */
+int VmState::run_step() {
+  int res;
+  Guard guard(this);
+  try {
+    try {
+      res = step();
+      VM_LOG_MASK(this, vm::VmLog::GasRemaining) << "gas remaining: " << gas.gas_remaining;
+      gas.check();
+    } catch (vm::CellBuilder::CellWriteError) {
+      throw VmError{Excno::cell_ov};
+    } catch (vm::CellBuilder::CellCreateError) {
+      throw VmError{Excno::cell_ov};
+    } catch (vm::CellSlice::CellReadError) {
+      throw VmError{Excno::cell_und};
+    }
+  } catch (const VmError& vme) {
+    VM_LOG(this) << "handling exception code " << vme.get_errno() << ": " << vme.get_msg();
+    try {
+      ++steps;
+      res = throw_exception(vme.get_errno(), false);    // no VM_LOG: just done above
+    } catch (const VmError& vme2) {
+      VM_LOG(this) << "exception " << vme2.get_errno() << " while handling exception: " << vme.get_msg();
+      res = ~vme2.get_errno();
+      exit_code = res;
+      return res;
+    }
+  }
+
+  exit_code = res;
+
+  if (res) {
+    // res will be non-zero if there are no more instructions to run
+    if ((res | 1) == -1 && !try_commit()) {
+      VM_LOG(this) << "automatic commit failed (new data or action cells too deep)";
+      get_stack().clear();
+      get_stack().push_smallint(0);
+      return ~(int)Excno::cell_ov;
+    }
+    return res;
+  }
+  return res;
+}
+
+/**
+ * Executes instructions one by one until end
+ */
 int VmState::run_inner() {
   int res;
   Guard guard(this);
   do {
-    try {
-      try {
-        res = step();
-        VM_LOG_MASK(this, vm::VmLog::GasRemaining) << "gas remaining: " << gas.gas_remaining;
-        gas.check();
-      } catch (vm::CellBuilder::CellWriteError) {
-        throw VmError{Excno::cell_ov};
-      } catch (vm::CellBuilder::CellCreateError) {
-        throw VmError{Excno::cell_ov};
-      } catch (vm::CellSlice::CellReadError) {
-        throw VmError{Excno::cell_und};
-      }
-    } catch (const VmError& vme) {
-      VM_LOG(this) << "handling exception code " << vme.get_errno() << ": " << vme.get_msg();
-      try {
-        ++steps;
-        res = throw_exception(vme.get_errno());
-      } catch (const VmError& vme2) {
-        VM_LOG(this) << "exception " << vme2.get_errno() << " while handling exception: " << vme.get_msg();
-        return ~vme2.get_errno();
-      }
-    }
+    res = run_step();
   } while (!res);
-  if ((res | 1) == -1 && !try_commit()) {
-    VM_LOG(this) << "automatic commit failed (new data or action cells too deep)";
-    get_stack().clear();
-    get_stack().push_smallint(0);
-    return ~(int)Excno::cell_ov;
-  }
   return res;
 }
 
@@ -515,7 +587,7 @@ int VmState::run() {
         restore_parent_vm(~res);
       }
       res = run_inner();
-    } catch (VmNoGas &vmoog) {
+    } catch (VmNoGas& vmoog) {
       ++steps;
       VM_LOG(this) << "unhandled out-of-gas exception: gas consumed=" << gas.gas_consumed()
                    << ", limit=" << gas.gas_limit;
@@ -531,6 +603,7 @@ int VmState::run() {
         ss << "\n";
         VM_LOG(this) << ss.str();
       }
+      exit_code = res;
       return res;
     }
     restore_parent = true;
@@ -643,7 +716,12 @@ Ref<Cell> VmState::load_library(td::ConstBitPtr hash) {
       return lib;
     }
   }
-  missing_library = td::Bits256{hash};
+  auto missing = td::Bits256{hash};
+  if (missing_library_handler.callback != nullptr) {
+    auto missing_hex = missing.to_hex();
+    missing_library_handler.callback(missing_library_handler.ctx, missing_hex.c_str());
+  }
+  missing_library = missing;
   return {};
 }
 

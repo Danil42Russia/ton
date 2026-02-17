@@ -1,3 +1,5 @@
+import "@stdlib/lisp-lists"
+import "@stdlib/strings"
 
 struct JustInt32 {
     v: MInt32
@@ -26,7 +28,7 @@ struct Point3d {
 }
 
 struct DataWithCell {
-    a: address
+    a: address?
     v: coins
     p: Cell<Point>?
     payload: cell? = null
@@ -46,6 +48,25 @@ fun map<K, V>.calculateSize(self) {
         r = self.iterateNext(r);
     }
     return size;
+}
+
+
+struct LinkedMap {
+    values: array<int8>
+    tree: map<int32, LinkedMap>
+}
+
+fun LinkedMap.flattenValuesInto<T>(self, mutate out: array<T>): void {
+    var i = 0;
+    repeat (self.values.size()) {
+        out.push(self.values.get(i));
+        i += 1;
+    }
+    var it = self.tree.findFirst();
+    while (it.isFound) {
+        it.loadValue().flattenValuesInto(mutate out);
+        it = self.tree.iterateNext(it);
+    }
 }
 
 
@@ -135,10 +156,15 @@ fun test7() {
 
 @method_id(108)
 fun test8() {
-    var (a, m: map<int8, address>) = (1, createEmptyMap());
-    val prev1 = m.setAndGetPrevious(a, createAddressNone());
+    var (a, m: map<int8, address?>, m2: map<int8, any_address>) = (1, createEmptyMap(), createEmptyMap());
+    val prev1 = m.setAndGetPrevious(a, null);
     val prev2 = m.setAndGetPrevious(a, address("EQCRDM9h4k3UJdOePPuyX40mCgA4vxge5Dc5vjBR8djbEKC5"));
-    return (prev1.isFound, prev2.isFound, prev2.loadValue().isNone(), prev2.loadValue().isNone(), m.get(a).loadValue().getWorkchain());
+    val prev3 = m2.setAndGetPrevious(a, createAddressNone());
+    val prev4 = m2.setAndGetPrevious(a, address("EQCRDM9h4k3UJdOePPuyX40mCgA4vxge5Dc5vjBR8djbEKC5") as any_address);
+    return (
+        prev1.isFound, prev2.isFound, prev2.loadValue() == null, prev2.loadValue() == null, m.get(a).loadValue()!.getWorkchain(),
+        prev3.isFound, prev4.isFound, prev4.loadValue().isNone(), prev4.loadValue().isNone(), m2.get(a).loadValue()!.getWorkchain(),
+    );
 }
 
 @method_id(109)
@@ -280,18 +306,18 @@ fun test22() {
 @method_id(123)
 fun test23() {
     var m: map<Point, DataWithCell> = createEmptyMap();
-    val p1 = m.setAndGetPrevious({x:1,y:1}, {a: createAddressNone(), v: ton("0.05"), p: Point{x:10,y:10}.toCell(), payload: null});
-    val p2 = m.setAndGetPrevious({x:1,y:1}, {a: createAddressNone(), v: ton("0.1"), p: null, payload: createEmptyCell()});
-    return (p1.isFound, p2.isFound, p2.loadValue().p!.load(), m.mustGet({x:1,y:1}).a.isNone(), m.get({x:1,y:1}).loadValue().payload.depth());
+    val p1 = m.setAndGetPrevious({x:1,y:1}, {a: null, v: ton("0.05"), p: Point{x:10,y:10}.toCell(), payload: null});
+    val p2 = m.setAndGetPrevious({x:1,y:1}, {a: null, v: ton("0.1"), p: null, payload: createEmptyCell()});
+    return (p1.isFound, p2.isFound, p2.loadValue().p!.load(), m.mustGet({x:1,y:1}).a == null, m.get({x:1,y:1}).loadValue().payload.depth());
 }
 
 @method_id(124)
 fun test24() {
     var m = createEmptyMap<Point, DataWithCell>();
     val p1 = m.deleteAndGetDeleted({x: 1, y: 1});
-    m.set({x: 3, y: 3}, {a: createAddressNone(), v: ton("0.05"), p: Point{x:30,y:30}.toCell(), payload: createEmptyCell()});
-    m.set({x: 1, y: 1}, {a: createAddressNone(), v: ton("0.05"), p: Point{x:10,y:10}.toCell(), payload: null});
-    m.set({x: 2, y: 2}, {a: createAddressNone(), v: ton("0.05"), p: null, payload: null});
+    m.set({x: 3, y: 3}, {a: null, v: ton("0.05"), p: Point{x:30,y:30}.toCell(), payload: createEmptyCell()});
+    m.set({x: 1, y: 1}, {a: null, v: ton("0.05"), p: Point{x:10,y:10}.toCell(), payload: null});
+    m.set({x: 2, y: 2}, {a: null, v: ton("0.05"), p: null, payload: null});
     val k2 = m.findKeyGreaterOrEqual({x: 2, y: 2}).getKey();
     var r = m.findFirst();
     var t = createEmptyTuple();
@@ -328,7 +354,7 @@ fun test26() {
 @method_id(127)
 fun test27() {
     var m = createEmptyMap<int8, slice>();
-    m.set(1, "");
+    m.set(1, createEmptySlice());
     return (m.findFirst().getKey(), m.findFirst().loadValue().remainingBitsCount());
 }
 
@@ -350,10 +376,10 @@ fun test28() {
 @method_id(129)
 fun test29() {
     var m = createEmptyMap<int32, slice>();
-    val a1 = m.addIfNotExists(1, DataWithCell{a: createAddressNone(), v: 0, p: null, payload: null}.toCell().beginParse());
-    val a2 = m.addIfNotExists(2, DataWithCell{a: createAddressNone(), v: 0, p: Point{x:20,y:20}.toCell(), payload: null}.toCell().beginParse());
-    val a3 = m.addIfNotExists(3, DataWithCell{a: createAddressNone(), v: 0, p: Point{x:30,y:30}.toCell(), payload: createEmptyCell()}.toCell().beginParse());
-    val r4 = m.replaceAndGetPrevious(4, "");
+    val a1 = m.addIfNotExists(1, DataWithCell{a: null, v: 0, p: null, payload: null}.toCell().beginParse());
+    val a2 = m.addIfNotExists(2, DataWithCell{a: null, v: 0, p: Point{x:20,y:20}.toCell(), payload: null}.toCell().beginParse());
+    val a3 = m.addIfNotExists(3, DataWithCell{a: null, v: 0, p: Point{x:30,y:30}.toCell(), payload: createEmptyCell()}.toCell().beginParse());
+    val r4 = m.replaceAndGetPrevious(4, createEmptySlice());
     return (
         a1, a2, a3, r4, 
         DataWithCell.fromSlice(m.mustGet(2)).payload, 
@@ -406,7 +432,8 @@ fun test32() {
     m.set(stringHexToSlice("0304") as bits16, stringHexToSlice("bbbb") as bits16);
     val repl = m.replaceAndGetPrevious(stringHexToSlice("0304") as bits16, stringHexToSlice("0000") as bits16);
     var r = m.iteratePrev(m.findLast());
-    return ((r.getKey() as slice).remainingBitsCount(), (r.getKey() as slice).loadAny<Point>(), (r.loadValue() as slice).remainingBitsCount(), repl.isFound, (repl.loadValue() as slice).loadUint(8));
+    var (ks, vs, rs) = (r.getKey() as slice, r.loadValue() as slice, repl.loadValue() as slice);
+    return (ks.remainingBitsCount(), ks.loadAny<Point>(), (vs).remainingBitsCount(), repl.isFound, (rs).loadUint(8));
 }
 
 @method_id(133)
@@ -417,7 +444,7 @@ fun test33() {
 }
 
 @method_id(134)
-fun test34(z: int) {
+fun test34(z: int): array<unknown> {
     var m = createEmptyMap<uint32, Point3d>();
     m.set(123, {x: 10, y: 10, z});
     return [m.mustGet(123).z, m.addIfNotExists(456, {x: 10, y: z, z}), m.mustGet(456).y];
@@ -495,13 +522,13 @@ fun test39() {
 @method_id(140)
 fun test40() {
     var `m!empty` = createEmptyMap() as map<int32, int64>?;
-    var `m!filled` = createEmptyMap() as map<int32, int64>?;
+    var `m filled` = createEmptyMap() as map<int32, int64>?;
     var `m_null` = null as map<int32, int64>?;
 
-    `m!filled`!.set(10, 20);
+    `m filled`!.set(10, 20);
     return (
-        `m!empty` == null, `m!filled` == null, `m_null` == null, 777,
-        `m!empty`!.isEmpty(), `m!filled`!.isEmpty(), 777,
+        `m!empty` == null, `m filled` == null, `m_null` == null, 777,
+        `m!empty`!.isEmpty(), `m filled`!.isEmpty(), 777,
         `m!empty`, `m_null`,
     );
 }
@@ -520,6 +547,70 @@ fun test41() {
     );
 }
 
+@method_id(142)
+fun test42(dyn: int) {
+    var m = createEmptyMap<int8, int8>();
+    var t = createEmptyTuple();
+
+    try { m.mustGet(1, 123); }
+    catch (ex) { t.push(ex) }
+    try { m.mustGet(1, 12345); }
+    catch (ex) { t.push(ex) }
+    try { m.mustGet(1, dyn); }
+    catch (ex) { t.push(ex) }
+    try { m.mustGet(1, dyn * 10); }
+    catch (ex) { t.push(ex) }
+
+    return t;
+}
+
+@method_id(143)
+fun test43() {
+    var m = createEmptyMap<int32, lisp_list<int16>>();
+    m.set(1, [23, 24]);
+    m.set(2, [5]);
+    m.set(3, []);
+
+    // currently, this won't work without a call to `toCell` (or any other serialization function),
+    // because generic serializers for `lisp_list<T>` won't be instantiated
+    m = m.toCell().beginParse().loadAny<map<int32, lisp_list<int16>>>();
+
+    return (
+        m.mustGet(1),
+        m.mustGet(2),
+        m.mustGet(3),
+    );
+}
+
+@method_id(144)
+fun test44() {
+    var l = LinkedMap {
+        values: [1,2,3],
+        tree: createEmptyMap()
+    };
+    l.tree.set(1, {values: [4, 5], tree: createEmptyMap()});
+    l.tree.set(2, {values: [6, 7], tree: createEmptyMap()});
+
+    var totalValues = [] as array<int>;
+    l.flattenValuesInto(mutate totalValues);
+    return totalValues;
+}
+
+@method_id(145)
+fun test45() {
+    var m = createEmptyMap<int32, string>();
+    m.set(1, "1");
+    m.set(2, "3");
+    m.replaceIfExists(2, "2");
+    m.set(100, StringBuilder{}.append("1").append("0").append("0").build());
+    return (
+        m.get(2).loadValue().beginParse().bitsEqual("2".literalSlice()),
+        m.mustGet(1).calculateLength(),
+        m.mustGet(100).beginParse().remainingBitsAndRefsCount(),
+        m.mustGet(100).calculateLength(),
+    )
+}
+
 
 fun main() {
     __expect_type(createEmptyMap<int8, (int32, int64)>, "() -> map<int8, (int32, int64)>");
@@ -534,7 +625,7 @@ fun main() {
 @testcase | 105 |            | [ 1 10 2 20 3 30 30 30 20 10 ]
 @testcase | 106 |            | 2 1 2 3 20 30 -1 0
 @testcase | 107 |            | -1 0 0
-@testcase | 108 |            | 0 -1 -1 -1 0
+@testcase | 108 |            | 0 -1 -1 -1 0 0 -1 -1 -1 0
 @testcase | 109 |            | -1 50000000 (null) 0 10000000
 @testcase | 110 |            | -1 0 1024 0 -1 20
 @testcase | 111 |            | -1 -1 (null) 1 -1 (null) (null) 0
@@ -568,6 +659,10 @@ fun main() {
 @testcase | 139 |            | 0 -1 2
 @testcase | 140 |            | 0 0 -1 777 -1 0 777 (null) typeid-1 (null) 0
 @testcase | 141 |            | 0 -1 -1 0 -1
+@testcase | 142 | 80         | [ 123 12345 80 800 ]
+@testcase | 143 |            | [ 23 [ 24 (null) ] ] [ 5 (null) ] (null)
+@testcase | 144 |            | [ 1 2 3 4 5 6 7 ]
+@testcase | 145 |            | -1 1 8 1 3
 
 @fif_codegen
 """
